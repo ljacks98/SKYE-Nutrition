@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import { api } from "./api.js";
-import { Steps, DietTags, FoodLists, MessageThread, STATUS_LABEL, RATING_LABEL, RIDE_LABEL, RIDE_NEXT_LABEL, firstName, shortDate } from "./shared.jsx";
+import { Steps, DietTags, FoodLists, MessageThread, STATUS_LABEL, RATING_LABEL, RIDE_LABEL, RIDE_NEXT_LABEL, PICKUP_EASE_LABEL, COOKING_LABEL, HELPFUL_LABEL, firstName, shortDate } from "./shared.jsx";
 
 // One survey question as large tap-friendly choices.
 function Choices({ legend, name, options, answers, setAnswers }) {
@@ -147,6 +147,7 @@ function CurrentPickup({ referral: r, onChange }) {
   }
 
   const waiting = ["referred", "accepted", "packed"].includes(r.status);
+  const delivered = r.handoff === "home" || r.ride?.kind === "delivery"; // food came to their door, so skip the getting-there questions
   return (
     <div className="pickup-card">
       <div className="pickup-code">
@@ -181,10 +182,13 @@ function CurrentPickup({ referral: r, onChange }) {
         )}
         {r.status === "picked_up" && surveyOpen && (
           <form className="survey" onSubmit={(e) => { e.preventDefault(); send("confirmed", answers); }}>
-            <p className="survey-intro">Glad you got it. Three quick questions help your care team plan your next pickup.</p>
-            <Choices legend="How was this pickup?" name="rating" options={[4, 3, 2, 1].map((n) => [n, RATING_LABEL[n]])} answers={answers} setAnswers={setAnswers} />
-            <Choices legend="How did you get to the pickup?" name="ride" options={Object.entries(RIDE_LABEL)} answers={answers} setAnswers={setAnswers} />
-            <Choices legend="Will you need a ride next time?" name="needsRideNext" options={Object.entries(RIDE_NEXT_LABEL)} answers={answers} setAnswers={setAnswers} />
+            <p className="survey-intro">Glad you got it. A few quick taps help your care team plan your next {delivered ? "delivery" : "pickup"}. Answer what you can.</p>
+            <Choices legend={delivered ? "How manageable was getting this delivery?" : "How manageable was getting your food?"} name="pickupEase" options={Object.entries(PICKUP_EASE_LABEL)} answers={answers} setAnswers={setAnswers} />
+            <Choices legend="How easy was the food to cook or prepare?" name="cooking" options={Object.entries(COOKING_LABEL)} answers={answers} setAnswers={setAnswers} />
+            <Choices legend="Did this food help you eat for your health?" name="helpful" options={Object.entries(HELPFUL_LABEL)} answers={answers} setAnswers={setAnswers} />
+            <Choices legend={delivered ? "How was this delivery overall?" : "How was this pickup overall?"} name="rating" options={[4, 3, 2, 1].map((n) => [n, RATING_LABEL[n]])} answers={answers} setAnswers={setAnswers} />
+            {!delivered && <Choices legend="How did you get to the pickup?" name="ride" options={Object.entries(RIDE_LABEL)} answers={answers} setAnswers={setAnswers} />}
+            {!delivered && <Choices legend="Will you need a ride next time?" name="needsRideNext" options={Object.entries(RIDE_NEXT_LABEL)} answers={answers} setAnswers={setAnswers} />}
             <label className="survey-comment">
               Anything else your care team should know? (optional)
               <textarea rows={2} value={answers.comment ?? ""} onChange={(e) => setAnswers((a) => ({ ...a, comment: e.target.value }))} />

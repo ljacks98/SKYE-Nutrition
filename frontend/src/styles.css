@@ -559,3 +559,12 @@ aside details.panel { margin-top: 1.75rem; }
 .pflag { margin-right: 0.375rem; color: var(--signal); font-weight: 600; }
 .patients button.active .pflag { color: #FFC2CB; }
 .patients button.alert::before { border-color: var(--signal); }
+
+/* Patient survey answers on a referral */
+.survey-summary > p { margin: 0; }
+.survey-answers { display: grid; grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr)); gap: 0.375rem 1.25rem; margin: 0.5rem 0 0; }
+.survey-answers dt { color: var(--slate); font-size: 0.8125rem; }
+.survey-answers dd { margin: 0; font-weight: 600; }
+.survey-answers .flag dd { color: var(--signal); }
+.survey-summary .notes { margin: 0.5rem 0 0; }
+.table-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: 1rem; }

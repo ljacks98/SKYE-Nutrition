@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 
 const money = (n) => n.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 import { api } from "./api.js";
-import { STATUS_LABEL, RATING_LABEL, RIDE_LABEL, RIDE_NEXT_LABEL, when } from "./shared.jsx";
+import { STATUS_LABEL, RATING_LABEL, RIDE_LABEL, RIDE_NEXT_LABEL, PICKUP_EASE_LABEL, COOKING_LABEL, HELPFUL_LABEL, when } from "./shared.jsx";
 
 const pct = (part, whole) => (whole ? `${Math.round((part / whole) * 100)}%` : "—");
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -21,6 +21,8 @@ export default function Results() {
 
   const fb = data.feedback?.responses ? data.feedback : null;
   const count = (list, key) => list.find((x) => x.key === key)?.count ?? 0;
+  const answered = (list = []) => list.reduce((sum, x) => sum + x.count, 0); // patients who answered that question
+  const share = (list, ...keys) => pct(keys.reduce((sum, k) => sum + count(list, k), 0), answered(list));
 
   function downloadCsv() {
     const rows = [
@@ -56,13 +58,16 @@ export default function Results() {
       ...(fb ? [
         [],
         ["Patient survey responses", fb.responses],
+        ...(fb.pickupEase ?? []).map((x) => [`Getting the food: ${PICKUP_EASE_LABEL[x.key]}`, x.count]),
+        ...(fb.cooking ?? []).map((x) => [`Cooking it: ${COOKING_LABEL[x.key]}`, x.count]),
+        ...(fb.helpful ?? []).map((x) => [`Helped their diet: ${HELPFUL_LABEL[x.key]}`, x.count]),
         ...fb.rating.map((x) => [`Rated pickup: ${RATING_LABEL[x.key]}`, x.count]),
         ...fb.ride.map((x) => [`Got there: ${RIDE_LABEL[x.key]}`, x.count]),
         ...fb.needsRideNext.map((x) => [`Needs a ride next time: ${RIDE_NEXT_LABEL[x.key]}`, x.count]),
       ] : []),
       [],
-      ["Referral", "Referred on", "Household size", "Food partner", "Status", "Days to pickup", "Getting home", "Patient rating", "Needs a ride next time"],
-      ...data.rows.map((r) => [r.ref, r.referredOn, r.householdSize, r.partner, STATUS_LABEL[r.status], r.daysToPickup ?? "", r.gettingHome ?? "", r.rating ? RATING_LABEL[r.rating] : "", r.needsRideNext ? RIDE_NEXT_LABEL[r.needsRideNext] : ""]),
+      ["Referral", "Referred on", "Household size", "Food partner", "Status", "Days to pickup", "Getting home", "Patient rating", "Getting the food", "Cooking it", "Helped their diet", "Needs a ride next time"],
+      ...data.rows.map((r) => [r.ref, r.referredOn, r.householdSize, r.partner, STATUS_LABEL[r.status], r.daysToPickup ?? "", r.gettingHome ?? "", r.rating ? RATING_LABEL[r.rating] : "", PICKUP_EASE_LABEL[r.pickupEase] ?? "", COOKING_LABEL[r.cooking] ?? "", HELPFUL_LABEL[r.helpful] ?? "", r.needsRideNext ? RIDE_NEXT_LABEL[r.needsRideNext] : ""]),
     ];
     const csv = rows.map((row) => row.map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
     const link = document.createElement("a");
@@ -132,19 +137,32 @@ export default function Results() {
             <>
               <p className="lede">{fb.responses} {fb.responses === 1 ? "patient" : "patients"} answered the short survey when they confirmed pickup.</p>
               <ul className="findings">
+                {answered(fb.pickupEase) > 0 && <li><strong>{share(fb.pickupEase, "easy", "manageable")}</strong> said getting their food was easy or manageable, and <strong>{share(fb.pickupEase, "hard")}</strong> said it was hard.</li>}
+                {answered(fb.cooking) > 0 && <li><strong>{share(fb.cooking, "easy", "none")}</strong> said the food was easy to make or didn't need cooking, and <strong>{share(fb.cooking, "some", "hard")}</strong> found some or all of it hard to make.</li>}
+                {answered(fb.helpful) > 0 && <li><strong>{share(fb.helpful, "alot", "some")}</strong> said the food helped them eat for their health.</li>}
                 <li><strong>{pct(count(fb.rating, 4) + count(fb.rating, 3), fb.responses)}</strong> rated their pickup good or great.</li>
                 <li><strong>{pct(count(fb.ride, "none"), fb.responses)}</strong> didn't have a ride, and <strong>{pct(count(fb.ride, "program"), fb.responses)}</strong> got one from their clinic or health plan.</li>
                 <li><strong>{pct(count(fb.needsRideNext, "yes"), fb.responses)}</strong> said they will need a ride next time.</li>
               </ul>
-              <div className="table-wrap">
-                <table>
-                  <thead><tr><th>How they got to the pickup</th><th>Patients</th></tr></thead>
-                  <tbody>{fb.ride.map((x) => <tr key={x.key}><td>{RIDE_LABEL[x.key]}</td><td>{x.count}</td></tr>)}</tbody>
-                </table>
+              <div className="table-pair">
+                {fb.cooking && (
+                  <div className="table-wrap">
+                    <table>
+                      <thead><tr><th>How easy the food was to cook</th><th>Patients</th></tr></thead>
+                      <tbody>{fb.cooking.map((x) => <tr key={x.key}><td>{COOKING_LABEL[x.key]}</td><td>{x.count}</td></tr>)}</tbody>
+                    </table>
+                  </div>
+                )}
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>How they got to the pickup</th><th>Patients</th></tr></thead>
+                    <tbody>{fb.ride.map((x) => <tr key={x.key}><td>{RIDE_LABEL[x.key]}</td><td>{x.count}</td></tr>)}</tbody>
+                  </table>
+                </div>
               </div>
             </>
           ) : (
-            <p className="muted">No survey answers yet. Patients answer three quick questions when they confirm pickup.</p>
+            <p className="muted">No survey answers yet. Patients answer a few quick questions when they confirm pickup.</p>
           )}
 
           <h3>By week</h3>
@@ -162,13 +180,13 @@ export default function Results() {
           <h3>Every referral</h3>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Referral</th><th>Referred on</th><th>Household</th><th>Food partner</th><th>Status</th><th>Days to pickup</th><th>Getting home</th><th>Rating</th><th>Ride next time</th></tr></thead>
+              <thead><tr><th>Referral</th><th>Referred on</th><th>Household</th><th>Food partner</th><th>Status</th><th>Days to pickup</th><th>Getting home</th><th>Rating</th><th>Cooking</th><th>Ride next time</th></tr></thead>
               <tbody>
                 {data.rows.map((r) => (
                   <tr key={r.ref + r.referredOn}>
                     <td>{r.ref}</td><td>{r.referredOn}</td><td>{r.householdSize}</td><td>{r.partner}</td>
                     <td>{STATUS_LABEL[r.status]}</td><td>{r.daysToPickup ?? "—"}</td><td>{r.gettingHome ?? "—"}</td>
-                    <td>{r.rating ? RATING_LABEL[r.rating] : "—"}</td><td>{r.needsRideNext ? RIDE_NEXT_LABEL[r.needsRideNext] : "—"}</td>
+                    <td>{r.rating ? RATING_LABEL[r.rating] : "—"}</td><td>{COOKING_LABEL[r.cooking] ?? "—"}</td><td>{r.needsRideNext ? RIDE_NEXT_LABEL[r.needsRideNext] : "—"}</td>
                   </tr>
                 ))}
               </tbody>

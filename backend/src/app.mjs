@@ -57,19 +57,26 @@ const pickupPlaceFor = (partner, patient) =>
 
 // The short survey a patient answers when they confirm pickup. Keys are stored; the screens show the wording.
 const SURVEY = {
+  pickupEase: ["easy", "manageable", "hard"], // how manageable getting the food was
+  cooking: ["easy", "some", "hard", "none"], // how easy the food was to cook or prepare ("none" = it didn't need cooking)
+  helpful: ["alot", "some", "no"], // whether the food helped them eat for their health
   rating: [1, 2, 3, 4], // 4 = great, 3 = good, 2 = okay, 1 = not good
   ride: ["own", "someone", "program", "none"], // how they got to the pickup
   needsRideNext: ["yes", "no", "unsure"],
 };
 function cleanSurvey(input) {
   if (!input || typeof input !== "object") return undefined;
+  const pick = (field) => (SURVEY[field].includes(input[field]) ? input[field] : undefined);
   const survey = {
+    pickupEase: pick("pickupEase"),
+    cooking: pick("cooking"),
+    helpful: pick("helpful"),
     rating: SURVEY.rating.includes(Number(input.rating)) ? Number(input.rating) : undefined,
-    ride: SURVEY.ride.includes(input.ride) ? input.ride : undefined,
-    needsRideNext: SURVEY.needsRideNext.includes(input.needsRideNext) ? input.needsRideNext : undefined,
+    ride: pick("ride"),
+    needsRideNext: pick("needsRideNext"),
     comment: text(input.comment, 500) || undefined,
   };
-  if (!survey.rating && !survey.ride && !survey.needsRideNext && !survey.comment) return undefined;
+  if (Object.values(survey).every((v) => v === undefined)) return undefined;
   return { ...survey, at: new Date().toISOString() };
 }
 
@@ -521,6 +528,9 @@ function resultsFrom(referrals, patients = []) {
     transport,
     feedback: {
       responses: surveys.length,
+      pickupEase: tally("pickupEase", SURVEY.pickupEase),
+      cooking: tally("cooking", SURVEY.cooking),
+      helpful: tally("helpful", SURVEY.helpful),
       rating: tally("rating", [4, 3, 2, 1]),
       ride: tally("ride", SURVEY.ride),
       needsRideNext: tally("needsRideNext", SURVEY.needsRideNext),
@@ -548,6 +558,9 @@ function resultsFrom(referrals, patients = []) {
           partner: r.partner,
           daysToPickup: pick ? Math.round(((Date.parse(pick.at) - Date.parse(r.createdAt)) / 86400000) * 10) / 10 : null,
           rating: r.survey?.rating ?? null,
+          pickupEase: r.survey?.pickupEase ?? null,
+          cooking: r.survey?.cooking ?? null,
+          helpful: r.survey?.helpful ?? null,
           needsRideNext: r.survey?.needsRideNext ?? null,
           tailored: Boolean(r.diet),
           gettingHome: r.ride && r.ride.status !== "cancelled" ? `${r.ride.kind === "ride" ? "Ride" : "Home delivery"}, ${r.ride.status}` : "Dialysis visit",
@@ -1034,9 +1047,18 @@ function demoData(by) {
     r.status = r.history[r.history.length - 1].status;
     if (r.status === "confirmed") {
       // Made-up survey answers so the results page has something to show.
-      const answers = [[4, "own", "no"], [3, "someone", "yes"], [4, "program", "no"], [2, "none", "yes", "Hard to get a ride after treatment."], [4, "someone", "unsure"], [3, "own", "no"], [4, "program", "yes"]];
-      const [rating, ride, needsRideNext, comment] = answers[confirmedCount++ % answers.length];
-      r.survey = { rating, ride, needsRideNext, comment, at: r.history[r.history.length - 1].at };
+      // [rating, how they got there, ride next time, getting the food, cooking, helped their diet, comment]
+      const answers = [
+        [4, "own", "no", "easy", "easy", "alot"],
+        [3, "someone", "yes", "manageable", "some", "alot", "Some of the vegetables took too long to cook after treatment."],
+        [4, "program", "no", "easy", "none", "alot"],
+        [2, "none", "yes", "hard", "easy", "some", "Hard to get a ride after treatment."],
+        [4, "someone", "unsure", "manageable", "easy", "alot"],
+        [3, "own", "no", "easy", "hard", "some", "I'm too tired to cook on dialysis days."],
+        [4, "program", "yes", "manageable", "none", "alot"],
+      ];
+      const [rating, ride, needsRideNext, pickupEase, cooking, helpful, comment] = answers[confirmedCount++ % answers.length];
+      r.survey = { pickupEase, cooking, helpful, rating, ride, needsRideNext, comment, at: r.history[r.history.length - 1].at };
     }
     referrals.push(r);
   });
