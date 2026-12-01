@@ -28,6 +28,33 @@ const ADMIN_ROUTES = ["GET /access-requests", "POST /access-requests/{id}/decisi
 const STEPS = ["referred", "accepted", "packed", "picked_up", "confirmed"];
 const DEFAULT_PARTNER = "Riverside Community Pantry";
 
+// Food partners a care manager can send a referral to. City pantries plus rural options: a food hub, a church pantry,
+// a mobile pantry, a grocery store, a farm stand and a meals program. All made up for the demo; swap in real partners
+// before a pilot. handoff says where the patient gets the food: "clinic" (the partner drops boxes at the dialysis
+// clinic), "partner" (the patient picks up at the partner's place), or "home" (the partner delivers).
+const FOOD_PARTNERS = [
+  { name: "Riverside Community Pantry", type: "Food pantry", area: "City", place: "Downtown", handoff: "clinic",
+    offers: ["Renal-friendly boxes", "Fresh produce", "Shelf-stable staples"], hours: "Drops off at the clinic on treatment days" },
+  { name: "Eastside Food Collective", type: "Food pantry", area: "City", place: "East side", handoff: "clinic",
+    offers: ["Renal-friendly boxes", "Culturally familiar staples"], hours: "Drops off at the clinic on treatment days" },
+  { name: "Harvest Creek Food Hub", type: "Food hub", area: "Rural", place: "Cedar Fork", handoff: "clinic",
+    offers: ["Produce from local farms", "Renal-friendly boxes", "Eggs and fresh meat"], hours: "Drops off at rural clinics twice a week" },
+  { name: "Pine Hollow Church Pantry", type: "Food pantry", area: "Rural", place: "Pine Hollow", handoff: "partner",
+    offers: ["Shelf-stable staples", "Fresh produce in season"], hours: "Tuesday and Friday, 10 AM - 2 PM" },
+  { name: "Back Roads Mobile Pantry", type: "Mobile pantry", area: "Rural", place: "Six small-town stops", handoff: "partner",
+    offers: ["Fresh produce", "Shelf-stable staples", "Dairy"], hours: "A different town each weekday" },
+  { name: "Hollis Crossing Grocery", type: "Grocery store", area: "Rural", place: "Hollis Crossing", handoff: "partner",
+    offers: ["Produce prescription vouchers", "Takes SNAP and EBT", "Low-sodium options"], hours: "Open daily, 7 AM - 9 PM" },
+  { name: "Willow Bend Farm Stand", type: "Farm stand", area: "Rural", place: "Willow Bend", handoff: "partner",
+    offers: ["Fresh produce", "Doubles SNAP dollars on produce"], hours: "Saturdays, 8 AM - 1 PM" },
+  { name: "Countryside Meals Program", type: "Meal delivery", area: "Rural", place: "Delivers across three counties", handoff: "home",
+    offers: ["Ready-to-eat meals", "Medically tailored meals", "For patients who can't cook"], hours: "Delivers weekdays" },
+];
+const partnerNamed = (name) => FOOD_PARTNERS.find((p) => p.name === name);
+// Where the patient picks up the food from this partner.
+const pickupPlaceFor = (partner, patient) =>
+  partner.handoff === "clinic" ? patient.clinic : partner.handoff === "home" ? "Home delivery" : `${partner.name}, ${partner.place}`;
+
 // The short survey a patient answers when they confirm pickup. Keys are stored; the screens show the wording.
 const SURVEY = {
   rating: [1, 2, 3, 4], // 4 = great, 3 = good, 2 = okay, 1 = not good
@@ -130,7 +157,7 @@ async function patientFor(who) {
 }
 
 // What a food partner may see: enough to pack and hand over food, and nothing clinical.
-const forPartner = ({ pickupCode, patientId, createdBy, survey, messages, needsReply, lastReminderAt, ride, ...rest }) => ({
+const forPartner = ({ pickupCode, patientId, createdBy, survey, messages, lastReminderAt, ride, ...rest }) => ({
   ...rest,
   ride: ride && { kind: ride.kind, status: ride.status, when: ride.when, partner: ride.partner }, // so they know a driver is coming, nothing more
 });
@@ -163,7 +190,7 @@ function setTransport(referral, patient, body, by) {
   const active = referral.ride && ["requested", "scheduled"].includes(referral.ride.status);
   if (delivery === "dialysis-visit") {
     referral.delivery = delivery;
-    if (active) rideStep(referral.ride, "cancelled", by, "Care manager switched to pickup during the dialysis visit.");
+    if (active) rideStep(referral.ride, "cancelled", by, "Care manager switched to no ride needed.");
     return null;
   }
   if (!patient.address) return `Add ${patient.name.split(" ")[0]}'s home address first, under Contact and texts.`;
@@ -213,7 +240,6 @@ const cleanCost = (value) => {
 // In the demo, texts are recorded on the referral and shown on the patient's card instead of going to a real phone.
 // To send real texts, register a number in AWS End User Messaging SMS and send from sendText below.
 // Texts never include diagnoses or diet details, since anyone holding the phone can read them.
-const SAFETY_LINE = "For medical questions, call your clinic. In an emergency, call 911.";
 const textsOk = (patient) => patient?.textsOk === "Yes" && Boolean(patient.phone);
 
 function cleanPhone(value) {
@@ -222,18 +248,28 @@ function cleanPhone(value) {
   return digits.length === 10 ? `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}` : null; // null = not a valid US number
 }
 
+// Texts on a referral: what TrueMatch sent and what the patient texted back. Care teams already have their own way to
+// talk with patients, so TrueMatch is not a chat: it only reads 1, 2 and STOP.
 function addMessage(referral, from, via, body, extra = {}, at = new Date().toISOString()) {
   referral.messages = [...(referral.messages ?? []), { id: randomUUID(), at, from, via, body, ...extra }];
-  if (from === "patient") referral.needsReply = true; // shows on the care manager's board until handled
-  if (from === "care-manager") referral.needsReply = false;
   return referral;
 }
 
+// A food partner that delivers (handoff "home") gets delivery wording instead of pickup wording.
+const delivers = (r) => r.handoff === "home";
 const TEXTS = {
-  referred: (r) => `TrueMatch: Your care team set up a food pickup for you from ${r.partner}. We'll text you when it's ready. Reply STOP to stop texts.`,
-  packed: (r, place) => `TrueMatch: Your food is ready. Pick it up ${r.pickupWindow} at ${place}. Your code is ${r.pickupCode}. Reply 1 if you'll be there or 2 if you can't make it.`,
-  reminder: (r, place) => `TrueMatch reminder: Your food pickup is ${r.pickupWindow} at ${place}. Your code is ${r.pickupCode}. Reply 1 if you'll be there or 2 if you can't make it.`,
-  picked_up: () => "TrueMatch: Thanks for picking up your food. Reply 1 if you got everything or 2 if something was wrong.",
+  referred: (r) => delivers(r)
+    ? `TrueMatch: Your care team set up a meal delivery for you from ${r.partner}. We'll text you when it's on the way. Reply STOP to stop texts.`
+    : `TrueMatch: Your care team set up a food pickup for you from ${r.partner}. We'll text you when it's ready. Reply STOP to stop texts.`,
+  packed: (r, place) => delivers(r)
+    ? `TrueMatch: Your food is ready. ${r.partner} delivers it to your home ${r.pickupWindow}. Show the driver your code ${r.pickupCode}. Reply 1 if you'll be home or 2 if you won't.`
+    : `TrueMatch: Your food is ready. Pick it up ${r.pickupWindow} at ${place}. Your code is ${r.pickupCode}. Reply 1 if you'll be there or 2 if you can't make it.`,
+  reminder: (r, place) => delivers(r)
+    ? `TrueMatch reminder: ${r.partner} delivers your food ${r.pickupWindow}. Show the driver your code ${r.pickupCode}. Reply 1 if you'll be home or 2 if you won't.`
+    : `TrueMatch reminder: Your food pickup is ${r.pickupWindow} at ${place}. Your code is ${r.pickupCode}. Reply 1 if you'll be there or 2 if you can't make it.`,
+  picked_up: (r) => delivers(r)
+    ? "TrueMatch: Your food was delivered. Reply 1 if you got everything or 2 if something was wrong."
+    : "TrueMatch: Thanks for picking up your food. Reply 1 if you got everything or 2 if something was wrong.",
   rideScheduled: (r) => `TrueMatch: Your ride to pick up your food is set for ${r.ride.when}. ${r.ride.partner} will call you before they arrive.`,
   deliveryScheduled: (r) => `TrueMatch: Your food will be delivered ${r.ride.when} by ${r.ride.partner}. Have your pickup code ready to show the driver.`,
 };
@@ -247,13 +283,13 @@ function sendText(patient, referral, kind, at) {
   return true;
 }
 
-// A patient's text reply. 1 and 2 mean different things before and after pickup; anything else goes to the care manager.
+// A patient's text reply. 1 and 2 mean different things before and after pickup; anything else gets a pointer to the clinic.
 function handleTextReply(referral, body, by) {
   const answer = body.trim().toUpperCase();
   addMessage(referral, "patient", "text", body.trim());
   const beforePickup = ["referred", "accepted", "packed"].includes(referral.status);
   const afterPickup = referral.status === "picked_up";
-  const handled = (reply) => { referral.needsReply = false; return { reply }; };
+  const handled = (reply) => ({ reply });
   if (answer === "STOP") return { stop: true, ...handled("TrueMatch: You won't get any more texts. Your care manager can turn them back on.") };
   if (answer === "1" && beforePickup) {
     referral.comingConfirmed = new Date().toISOString();
@@ -271,7 +307,7 @@ function handleTextReply(referral, body, by) {
     advance(referral, "issue", by, "Replied by text: something was wrong with the order.");
     return handled("TrueMatch: Sorry about that. Your care manager will follow up.");
   }
-  return { reply: `TrueMatch: Thanks, we passed your message to your care manager. ${SAFETY_LINE}` };
+  return { reply: `TrueMatch: This number only reads 1, 2 or STOP. To reach your care team, call your clinic. In an emergency, call 911.` };
 }
 
 // ---- Outcomes a care manager records per patient: the 12 weeks before TrueMatch vs the latest 12 weeks ----
@@ -541,6 +577,7 @@ export const handler = async (event) => {
       const request = await getRequest(who.sub);
       if (request) me.request = { role: request.role, status: request.status, createdAt: request.createdAt, decisionNote: request.decisionNote };
       if (who.demo) me.demoPatients = (await scanAll(PATIENTS_TABLE)).map((p) => ({ id: p.id, name: p.name })).sort((a, b) => a.name.localeCompare(b.name));
+      if (is("care-manager")) me.foodPartners = FOOD_PARTNERS;
       if (is("patient")) {
         const p = await patientFor(who);
         me.patient = p ? { id: p.id, name: p.name, clinic: p.clinic, householdSize: p.householdSize, food: foodPlanFor(p), textsTo: textsOk(p) ? p.phone.slice(-4) : null } : null;
@@ -570,6 +607,7 @@ export const handler = async (event) => {
         patientEmail: text(body.patientEmail, 200).toLowerCase() || undefined,
         phone: cleanPhone(body.phone) || undefined,
         address: text(body.address, 160) || undefined,
+        community: body.community === "Rural" ? "Rural" : "City",
         textsOk: body.textsOk === "Yes" && cleanPhone(body.phone) ? "Yes" : "No",
         dryWeightKg: nums.dryWeightKg,
         householdSize: Math.round(nums.householdSize),
@@ -612,6 +650,7 @@ export const handler = async (event) => {
       patient.phone = phone || undefined;
       patient.textsOk = body.textsOk === "Yes" ? "Yes" : "No";
       if (body.address !== undefined) patient.address = text(body.address, 160) || undefined;
+      if (body.community !== undefined) patient.community = body.community === "Rural" ? "Rural" : "City";
       await db.send(new PutCommand({ TableName: PATIENTS_TABLE, Item: patient }));
       return reply(200, withFood(patient));
     }
@@ -664,6 +703,8 @@ export const handler = async (event) => {
       if (!patient) return reply(404, { error: "This patient doesn't exist. Refresh the patient list." });
       if (patient.optedIn !== "Yes") return reply(400, { error: `${patient.name} hasn't opted in to food referrals. Record their opt-in first.` });
       if (!text(body.need) || !text(body.pickupWindow)) return reply(400, { error: "Choose what the household needs and when they'll pick it up." });
+      const foodPartner = partnerNamed(text(body.partner) || DEFAULT_PARTNER);
+      if (!foodPartner) return reply(400, { error: "Choose a food partner from the list." });
       const referral = advance({
         id: randomUUID(),
         ref: newRef(),
@@ -671,9 +712,11 @@ export const handler = async (event) => {
         patientName: patient.name,
         householdSize: patient.householdSize,
         need: text(body.need),
-        pickupLocation: text(body.pickupLocation) || patient.clinic,
+        pickupLocation: text(body.pickupLocation) || pickupPlaceFor(foodPartner, patient),
         pickupWindow: text(body.pickupWindow),
-        partner: text(body.partner) || DEFAULT_PARTNER,
+        partner: foodPartner.name,
+        partnerType: foodPartner.type,
+        handoff: foodPartner.handoff, // clinic, partner, or home: how the patient gets the food when no trip is arranged
         notes: text(body.notes, 500),
         diet: dietFor(patient),
         pickupCode: newPickupCode(),
@@ -769,30 +812,23 @@ export const handler = async (event) => {
       return reply(200, forTransport(referral));
     }
 
-    // Messages about one pickup. Patients send a note, or in the demo reply to a text; care managers reply.
+    // A patient's text reply (1, 2 or STOP). In the demo the Reply buttons on the patient card stand in for texting back;
+    // with real texts, the SMS service would call this. There are no notes or care manager replies: care teams already
+    // have their own way to reach patients.
     case "POST /referrals/{id}/messages": {
-      const referral = await getReferral(patientId);
-      if (!referral) return reply(404, { error: "This referral doesn't exist. Refresh the page." });
-      const message = text(body.body, 500);
-      if (!message) return reply(400, { error: "Write a message first." });
-      if (is("care-manager")) {
-        addMessage(referral, "care-manager", "app", message, { by: who.email });
-        await saveReferral(referral);
-        return reply(200, referral);
-      }
       if (!is("patient")) return forbidden();
+      const referral = await getReferral(patientId);
       const me = await patientFor(who);
-      if (!me || me.id !== referral.patientId) return reply(404, { error: "This referral doesn't exist. Refresh the page." });
-      if (body.via === "text") {
-        if (!textsOk(me)) return reply(400, { error: "Texts are turned off for this patient." });
-        const result = handleTextReply(referral, message, who.email);
-        addMessage(referral, "truematch", "text", result.reply, { kind: "auto" });
-        if (result.stop) {
-          me.textsOk = "No";
-          await db.send(new PutCommand({ TableName: PATIENTS_TABLE, Item: me }));
-        }
-      } else {
-        addMessage(referral, "patient", "app", message);
+      if (!referral || !me || me.id !== referral.patientId) return reply(404, { error: "This referral doesn't exist. Refresh the page." });
+      if (body.via !== "text") return reply(400, { error: "TrueMatch only takes text replies: 1, 2 or STOP. To reach your care team, call your clinic." });
+      const message = text(body.body, 160);
+      if (!message) return reply(400, { error: "Reply with 1, 2 or STOP." });
+      if (!textsOk(me)) return reply(400, { error: "Texts are turned off for this patient." });
+      const result = handleTextReply(referral, message, who.email);
+      addMessage(referral, "truematch", "text", result.reply, { kind: "auto" });
+      if (result.stop) {
+        me.textsOk = "No";
+        await db.send(new PutCommand({ TableName: PATIENTS_TABLE, Item: me }));
       }
       await saveReferral(referral);
       return reply(200, forPatient(referral));
@@ -807,16 +843,6 @@ export const handler = async (event) => {
       const patient = await getPatient(referral.patientId);
       if (!sendText(patient, referral, "reminder")) return reply(400, { error: `${referral.patientName} hasn't agreed to texts, or has no mobile number on file.` });
       referral.lastReminderAt = new Date().toISOString();
-      await saveReferral(referral);
-      return reply(200, referral);
-    }
-
-    // A care manager marks a patient's message as handled, without replying in TrueMatch (for example after a phone call).
-    case "POST /referrals/{id}/handled": {
-      if (!is("care-manager")) return forbidden();
-      const referral = await getReferral(patientId);
-      if (!referral) return reply(404, { error: "This referral doesn't exist. Refresh the page." });
-      referral.needsReply = false;
       await saveReferral(referral);
       return reply(200, referral);
     }
@@ -959,6 +985,7 @@ function demoData(by) {
       id: `demo-pt-${i + 1}`, name, dob, dryWeightKg, schedule, access, householdSize, clinic: clinics[clinic], optedIn, createdBy: by,
       phone: `(919) 555-01${String(i + 1).padStart(2, "0")}`, textsOk: i === 3 ? "No" : "Yes", // made-up 555 numbers; Henry prefers calls
       address: `${100 + i * 12} Demo Street, Durham, NC`, // made-up
+      community: i === 3 || i === 4 ? "Rural" : "City", // Henry and Aisha live out in the country
       health: { conditions, tailorFood, plan: { name: planName, type: planType, benefits }, updatedAt: new Date(now).toISOString(), updatedBy: by },
       outcomes: o ? {
         hospitalBefore: o[0], hospitalAfter: o[1], erBefore: o[2], erAfter: o[3], missedBefore: o[4], missedAfter: o[5],
@@ -997,7 +1024,7 @@ function demoData(by) {
       id: `demo-ref-${n + 1}`, ref: `TM-${1040 + n}`, patientId: p.id, patientName: p.name, householdSize: p.householdSize,
       // Pickups happen after treatment on one of the patient's own dialysis days.
       need: needs[n % needs.length], pickupLocation: p.clinic, pickupWindow: `${p.schedule.startsWith("Mon") ? "Wednesday" : "Thursday"} after treatment`,
-      partner: p.clinic === clinics[0] ? "Riverside Community Pantry" : "Eastside Food Collective", notes: "",
+      partner: p.community === "Rural" ? "Harvest Creek Food Hub" : p.clinic === clinics[0] ? "Riverside Community Pantry" : "Eastside Food Collective", notes: "",
       diet: dietFor(p), pickupCode: code, createdAt: at(daysAgo), createdBy: by, history: [],
     };
     const last = furthest === "issue" ? steps.picked_up : furthest === "cancelled" ? steps.accepted : steps[furthest];
@@ -1036,7 +1063,12 @@ function demoData(by) {
     if (kind === "delivery" && status === "completed") r.history.find((h) => h.status === "picked_up").note = `Delivered home by ${partner}.`;
   }
 
-  // Made-up texts and notes, so the message threads have something to show.
+  // Aisha's last pickup came from a rural grocery store that takes produce prescription vouchers, on a day off.
+  const aisha = referrals.find((r) => r.pickupCode === "AYK3GH");
+  Object.assign(aisha, { partner: "Hollis Crossing Grocery", pickupLocation: "Hollis Crossing Grocery, Hollis Crossing", pickupWindow: "Tuesday 10 AM - 2 PM", need: "Fresh produce bag" });
+  for (const r of referrals) Object.assign(r, { partnerType: partnerNamed(r.partner).type, handoff: partnerNamed(r.partner).handoff });
+
+  // Made-up texts, so each pickup's text history has something to show.
   const historyAt = (r, status) => r.history.find((h) => h.status === status)?.at;
   for (const r of referrals) {
     const p = patients.find((x) => x.id === r.patientId);
@@ -1045,7 +1077,5 @@ function demoData(by) {
     if (historyAt(r, "packed")) sendText(p, r, "packed", historyAt(r, "packed"));
     if (historyAt(r, "picked_up")) sendText(p, r, "picked_up", historyAt(r, "picked_up"));
   }
-  const maya = referrals.find((r) => r.pickupCode === "Q7KM4T");
-  addMessage(maya, "patient", "app", "Can my daughter pick it up for me if I'm running late from treatment?", {}, new Date(now).toISOString()); // newest message
   return { patients, sessions, referrals };
 }

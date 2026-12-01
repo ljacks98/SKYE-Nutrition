@@ -61,7 +61,7 @@ export default function App({ user, signOut }) {
   else if (!role) body = me.admin ? <AdminRequests /> : <Waiting me={me} onCheckAgain={() => loadMe(true)} />;
   else {
     const key = `${role}-${patientId}-${reloads}`; // a fresh screen whenever the view changes
-    body = role === "care-manager" ? <CareManager key={key} />
+    body = role === "care-manager" ? <CareManager key={key} foodPartners={me.foodPartners} />
       : role === "food-partner" ? <FoodPartner key={key} />
       : role === "transport-partner" ? <TransportPartner key={key} />
       : <PatientCard key={key} />;

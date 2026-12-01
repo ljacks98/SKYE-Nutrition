@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import { api } from "./api.js";
-import { Steps, DietTags, FoodLists, MessageThread, MessageBox, SAFETY_LINE, STATUS_LABEL, RATING_LABEL, RIDE_LABEL, RIDE_NEXT_LABEL, firstName, shortDate } from "./shared.jsx";
+import { Steps, DietTags, FoodLists, MessageThread, STATUS_LABEL, RATING_LABEL, RIDE_LABEL, RIDE_NEXT_LABEL, firstName, shortDate } from "./shared.jsx";
 
 // One survey question as large tap-friendly choices.
 function Choices({ legend, name, options, answers, setAnswers }) {
@@ -70,8 +70,8 @@ export default function PatientCard() {
   );
 }
 
-// Texts from TrueMatch and notes with the care manager about the current pickup.
-// In the demo the texts show here; in a pilot they go to the patient's phone, and the Reply buttons stand in for texting back.
+// Texts from TrueMatch about the current pickup. In the demo the texts show here; in a pilot they go to the patient's
+// phone, and the Reply buttons stand in for texting back. It isn't a chat: care teams already have their own way to talk.
 function PickupMessages({ referral: r, textsTo, onChange }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -87,7 +87,7 @@ function PickupMessages({ referral: r, textsTo, onChange }) {
   }
   return (
     <section className="patient-messages">
-      <h3>Messages about this pickup</h3>
+      <h3>Texts about this pickup</h3>
       {textsTo ? <p className="muted small">Texts go to your phone ending in {textsTo}.</p> : <p className="muted small">Pickup texts are off. Ask your care manager if you'd like them.</p>}
       <MessageThread messages={messages} viewer="patient" />
       {canReply && (
@@ -98,13 +98,7 @@ function PickupMessages({ referral: r, textsTo, onChange }) {
         </div>
       )}
       {error && <p className="error">{error}</p>}
-      <MessageBox
-        label="Send a note to your care manager"
-        placeholder="For example: Can my daughter pick it up for me?"
-        sendLabel="Send note"
-        hint={`This is for questions about your food pickup. ${SAFETY_LINE}`}
-        onSend={(body) => api(`/referrals/${r.id}/messages`, { body }).then(onChange)}
-      />
+      <p className="muted small">Questions about your pickup? Call your care team at your clinic. In an emergency, call 911.</p>
     </section>
   );
 }
