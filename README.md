@@ -49,6 +49,18 @@ Everything on a patient's page sits in sections that open and close, each with a
 
 Each referral says how the food gets home: during the patient's dialysis visit (the default, since they're already at the clinic), a ride to the pickup, or home delivery. Rides and deliveries go to a transportation partner (a fifth account type, `transport-partner`), who schedules the trip, declines it with a reason, marks a ride done, or confirms a home delivery by entering the patient's pickup code at the door, which marks the food picked up. Patients with texts on get a text when a trip is scheduled. Transportation partners see only the patient's first name, home address, phone, and the place and time; never diagnoses, diet, health plan, messages, or the pickup code. Food partners only see that a driver is coming. Care managers record who pays (health plan benefit, program or grant, or volunteer), and Results for partners counts trips, completions and cost per trip.
 
+## Patient survey
+
+When a patient confirms they got their food, they answer a few quick tap questions, all optional:
+- How manageable getting the food was.
+- How easy it was to cook or prepare.
+- Whether it helped them eat for their health.
+- How the pickup went overall.
+- How they got there.
+- Whether they'll need a ride next time.
+
+Delivered food skips the two getting-there questions. Care managers see the answers on the referral, with hard answers marked in red. "Needs a ride next time" puts the patient in the overview's ride group, which is how ride requests get gathered. Results for partners shows the answers as percentages and counts, and the CSV includes them. Comments stay out of results.
+
 ## Pickup texts
 
 Care managers record a patient's mobile number and whether they agreed to pickup texts. TrueMatch texts the patient when a referral is sent, when the food is packed (with the pickup code), and after pickup. Care managers can also send a reminder. Replying 1 or 2 updates the referral (coming or not before pickup, got it or something was wrong after) and STOP turns texts off. Anything else gets an automatic answer to call their clinic, since care teams already have their own way to reach patients; TrueMatch has no chat. Care managers see each pickup's texts and replies, read only. Texts never mention diagnoses or diet, and they say "your clinic" instead of the clinic's name. Food partners never see texts or phone numbers.

@@ -19,18 +19,28 @@ export const RIDE_LABEL = {
   none: "I didn't have a ride",
 };
 export const RIDE_NEXT_LABEL = { yes: "Yes", no: "No", unsure: "Not sure" };
+export const PICKUP_EASE_LABEL = { easy: "Easy", manageable: "Manageable", hard: "Hard" };
+export const COOKING_LABEL = { easy: "Easy to make", some: "Some of it was hard to make", hard: "Too hard to make", none: "It didn't need cooking" };
+export const HELPFUL_LABEL = { alot: "Yes, a lot", some: "Some", no: "Not really" };
 
-// One line a care manager can read at a glance.
+// The patient's survey answers, one short line each, so a care manager can scan them. Answers that point to a
+// problem (hard to get, too hard to cook, didn't help, no ride) are marked so they stand out.
 export function SurveySummary({ survey }) {
   if (!survey) return null;
-  const parts = [
-    survey.rating && `Rated the pickup ${RATING_LABEL[survey.rating].toLowerCase()}`,
-    survey.ride && RIDE_LABEL[survey.ride].replace(/^I /, "they ").replace(/\bmy\b/g, "their").replace(/\bme\b/g, "them").replace(/^./, (c) => c.toLowerCase()),
-    survey.needsRideNext && (survey.needsRideNext === "yes" ? "needs a ride next time" : survey.needsRideNext === "no" ? "doesn't need a ride next time" : "not sure about a ride next time"),
-  ].filter(Boolean);
+  const rows = [
+    ["Getting the food", PICKUP_EASE_LABEL[survey.pickupEase], survey.pickupEase === "hard"],
+    ["Cooking it", COOKING_LABEL[survey.cooking], ["some", "hard"].includes(survey.cooking)],
+    ["Helped their diet", HELPFUL_LABEL[survey.helpful], survey.helpful === "no"],
+    ["Pickup overall", RATING_LABEL[survey.rating], survey.rating === 1],
+    ["How they got there", RIDE_LABEL[survey.ride], survey.ride === "none"],
+    ["Ride next time", RIDE_NEXT_LABEL[survey.needsRideNext], survey.needsRideNext === "yes"],
+  ].filter(([, answer]) => answer);
   return (
     <div className={`survey-summary ${survey.needsRideNext === "yes" ? "needs-ride" : ""}`}>
-      <p><strong>Patient feedback:</strong> {parts.join(", ")}.</p>
+      <p><strong>Patient survey</strong> <span className="muted small">{shortDate(survey.at)}</span></p>
+      <dl className="survey-answers">
+        {rows.map(([q, answer, flag]) => <div key={q} className={flag ? "flag" : ""}><dt>{q}</dt><dd>{answer}</dd></div>)}
+      </dl>
       {survey.comment && <p className="notes">"{survey.comment}"</p>}
     </div>
   );
