@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 // A referral's stops, in order. "issue" and "cancelled" are side exits shown under the line.
 export const STEPS = [
@@ -180,17 +180,10 @@ export function FoodLists({ food, chooseTitle = "Choose more", limitTitle = "Lim
   );
 }
 
-// ---- Messages about one pickup: TrueMatch texts, the patient's replies and notes, and the care manager's replies ----
-export const SAFETY_LINE = "For medical questions, call your clinic. In an emergency, call 911.";
-
+// ---- Texts on one pickup: what TrueMatch sent and the patient's 1, 2 or STOP replies. Not a chat. ----
 export function MessageThread({ messages, viewer }) {
-  if (!messages?.length) return <p className="muted small">No messages yet.</p>;
-  const label = (m) => {
-    if (m.from === "truematch") return "TrueMatch text";
-    if (m.from === "care-manager") return viewer === "patient" ? "Your care manager" : "Care manager";
-    const who = viewer === "patient" ? "You" : "Patient";
-    return m.via === "text" ? `${who}, by text` : `${who}, note`;
-  };
+  if (!messages?.length) return <p className="muted small">No texts yet.</p>;
+  const label = (m) => (m.from === "truematch" ? "TrueMatch text" : viewer === "patient" ? "You replied" : "Patient replied");
   return (
     <ol className="thread">
       {[...messages].sort((a, b) => a.at.localeCompare(b.at)).map((m) => (
@@ -203,40 +196,23 @@ export function MessageThread({ messages, viewer }) {
   );
 }
 
-// A small box for writing one message.
-export function MessageBox({ label, placeholder, sendLabel, onSend, hint }) {
-  const [body, setBody] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  async function submit(event) {
-    event.preventDefault();
-    if (!body.trim()) return;
-    setBusy(true); setError("");
-    try { await onSend(body.trim()); setBody(""); } catch (e) { setError(e.message); } finally { setBusy(false); }
-  }
-  return (
-    <form className="message-box" onSubmit={submit}>
-      <label>
-        {label}
-        <textarea rows={2} maxLength={500} value={body} placeholder={placeholder} onChange={(e) => setBody(e.target.value)} />
-      </label>
-      {hint && <p className="muted small">{hint}</p>}
-      {error && <p className="error">{error}</p>}
-      <button disabled={busy || !body.trim()}>{busy ? "Sending…" : sendLabel}</button>
-    </form>
-  );
-}
-
 // ---- Getting the food home: during the dialysis visit, a ride to the pickup, or home delivery ----
-export const DELIVERY_LABEL = { "dialysis-visit": "During their dialysis visit", ride: "Ride to the pickup", "home-delivery": "Home delivery" };
+export const DELIVERY_LABEL = { "dialysis-visit": "No ride needed", ride: "Ride to the pickup", "home-delivery": "Home delivery by a driver" };
 export const TRANSPORT_PARTNERS = ["Demo Volunteer Drivers", "Demo Ride Service"];
 export const COVERAGE = ["Health plan benefit", "Program or grant", "Volunteer, no cost"];
 export const TRIP_STATUS_LABEL = { requested: "requested", scheduled: "scheduled", completed: "done", declined: "declined", cancelled: "cancelled" };
 
 // One line saying how the food gets home, for any view. The ride object is already trimmed for that viewer by the server.
+// With no trip arranged, it depends on the partner: boxes at the clinic go home after treatment, store and pantry
+// pickups happen at the partner, and meal programs deliver.
 export function GettingHome({ referral: r }) {
   const ride = r.ride && r.ride.status !== "cancelled" ? r.ride : null;
-  if (!ride) return <p className="getting-home">Getting home: during the dialysis visit</p>;
+  if (!ride) {
+    const plain = r.handoff === "home" ? "the partner delivers it to their home"
+      : r.handoff === "partner" ? `they pick it up at ${r.pickupLocation}`
+      : "they take it home after their dialysis visit";
+    return <p className="getting-home">Getting home: {plain}</p>;
+  }
   const what = ride.kind === "ride" ? "Ride to the pickup" : "Home delivery";
   return (
     <p className={`getting-home trip-${ride.status}`}>
@@ -244,3 +220,43 @@ export function GettingHome({ referral: r }) {
     </p>
   );
 }
+
+// ---- Organizing long pages ----
+// A section that opens and closes, with a one-line summary that stays visible when it's closed.
+// It remembers whether you left it open (per section, in this browser), and listens for Expand all / Collapse all.
+const remembered = (id) => { try { return localStorage.getItem(`tm:open:${id}`); } catch { return null; } };
+const remember = (id, open) => { try { localStorage.setItem(`tm:open:${id}`, open ? "1" : "0"); } catch { /* storage off: just don't remember */ } };
+export const setAllPanels = (open) => window.dispatchEvent(new CustomEvent("tm:panels", { detail: open }));
+
+export function Panel({ id, title, summary, badge, defaultOpen = false, openSignal, className = "", children }) {
+  const [open, setOpen] = useState(() => {
+    const saved = id ? remembered(id) : null;
+    return saved === null ? defaultOpen : saved === "1";
+  });
+  useEffect(() => {
+    const all = (e) => setOpen(e.detail);
+    window.addEventListener("tm:panels", all);
+    return () => window.removeEventListener("tm:panels", all);
+  }, []);
+  useEffect(() => { if (openSignal) setOpen(true); }, [openSignal]); // something asked this panel to open (for example "New referral")
+  return (
+    <details className={`panel ${className}`} open={open} onToggle={(e) => { setOpen(e.currentTarget.open); if (id) remember(id, e.currentTarget.open); }}>
+      <summary>
+        <span className="panel-head">
+          <span className="panel-title">{title}</span>
+          {badge}
+          {summary && <span className="panel-summary">{summary}</span>}
+        </span>
+      </summary>
+      <div className="panel-body">{children}</div>
+    </details>
+  );
+}
+
+// A small colored label for where a referral stands.
+export function StatusPill({ status }) {
+  return <span className={`pill pill-${status}`}>{STATUS_LABEL[status]}</span>;
+}
+
+// Days since an ISO date, rounded down.
+export const daysSince = (iso) => Math.floor((Date.now() - new Date(iso).getTime()) / 86400000);

@@ -37,13 +37,21 @@ On each patient's page, the care manager records diagnoses (kidney failure on di
 
 The site follows the TrueMatch Resource Navigator brand guides. The logo is in `frontend/public` (`truematch-logo.png` with a transparent background, plus `favicon.png`, `apple-touch-icon.png` and `truematch-mark.png`, the rings on their own). Colors are Deep Navy `#011A3C` (primary, body text, buttons), Teal `#0198B0` (accents, never body text), White, and Light Gray `#DDE3E8` (borders and dividers), set as variables at the top of `frontend/src/styles.css`. Type is Montserrat 600 to 800 for page titles and headers and Inter 400 to 600 for everything else, both loaded from `@fontsource` so no font requests go to Google.
 
+## Food partners
+
+Care managers choose a food partner from a list of cards, each showing the type (food pantry, food hub, mobile pantry, grocery store, farm stand, meal delivery), the town, what it offers and how food changes hands. Each patient is marked City or Rural, and rural patients see rural partners first. The handoff decides the pickup place: hubs that drop off at the clinic use the patient's clinic, pantries and stores use their own address, and meal programs deliver to the home, so no ride is needed. The demo list (`FOOD_PARTNERS` in `backend/src/app.mjs`) is made up; replace it with the real partners before a pilot.
+
+## The care manager's page
+
+Everything on a patient's page sits in sections that open and close, each with a one line summary when closed, and the page remembers which sections were open. Each referral is a row showing where it stands, with filters for needs attention, in progress and done. A referral needs attention when a problem was reported, a ride was declined, or the food was picked up three or more days ago without the patient confirming. Those come first on the overview, where count tiles filter the list and a search box narrows it to one patient. Press / to jump to the patient search.
+
 ## Getting the food home
 
 Each referral says how the food gets home: during the patient's dialysis visit (the default, since they're already at the clinic), a ride to the pickup, or home delivery. Rides and deliveries go to a transportation partner (a fifth account type, `transport-partner`), who schedules the trip, declines it with a reason, marks a ride done, or confirms a home delivery by entering the patient's pickup code at the door, which marks the food picked up. Patients with texts on get a text when a trip is scheduled. Transportation partners see only the patient's first name, home address, phone, and the place and time; never diagnoses, diet, health plan, messages, or the pickup code. Food partners only see that a driver is coming. Care managers record who pays (health plan benefit, program or grant, or volunteer), and Results for partners counts trips, completions and cost per trip.
 
-## Pickup texts and messages
+## Pickup texts
 
-Care managers record a patient's mobile number and whether they agreed to pickup texts. TrueMatch texts the patient when a referral is sent, when the food is packed (with the pickup code), and after pickup. Care managers can also send a reminder. Replying 1 or 2 updates the referral (coming or not before pickup, got it or something was wrong after), STOP turns texts off, and anything else goes to the care manager. Each pickup also has a message thread where the patient can leave a note and the care manager can reply. Texts never mention diagnoses or diet, and they say "your clinic" instead of the clinic's name. Food partners never see messages or phone numbers.
+Care managers record a patient's mobile number and whether they agreed to pickup texts. TrueMatch texts the patient when a referral is sent, when the food is packed (with the pickup code), and after pickup. Care managers can also send a reminder. Replying 1 or 2 updates the referral (coming or not before pickup, got it or something was wrong after) and STOP turns texts off. Anything else gets an automatic answer to call their clinic, since care teams already have their own way to reach patients; TrueMatch has no chat. Care managers see each pickup's texts and replies, read only. Texts never mention diagnoses or diet, and they say "your clinic" instead of the clinic's name. Food partners never see texts or phone numbers.
 
 In the demo, texts are recorded and shown on the patient's card instead of going to a real phone, and the Reply 1 and Reply 2 buttons stand in for texting back. Sending real texts needs a registered number in AWS End User Messaging SMS (`sendText` in `backend/src/app.mjs` is where it plugs in), plus a review of the wording and consent process before real patients.
 

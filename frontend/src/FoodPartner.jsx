@@ -40,7 +40,7 @@ export default function FoodPartner() {
                     <span className="muted">{r.ref}</span>
                   </div>
                   <p className="ref-meta">
-                    {r.need}, household of {r.householdSize}. Pickup at {r.pickupLocation}, {r.pickupWindow}.
+                    {r.need}, household of {r.householdSize}. {r.handoff === "home" ? `You deliver to their home, ${r.pickupWindow}.` : `Pickup at ${r.pickupLocation}, ${r.pickupWindow}.`}
                   </p>
                   {r.diet && (
                     <details className="diet" open={status === "accepted"}>

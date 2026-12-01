@@ -143,7 +143,6 @@ Resources:
         RecordContact: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/patients/{id}/contact" } }
         PickupMessage: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/referrals/{id}/messages" } }
         PickupReminder: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/referrals/{id}/remind" } }
-        MessageHandled: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/referrals/{id}/handled" } }
         ChangeTransport: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/referrals/{id}/transport" } }
         ListRides: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /rides } }
         UpdateRide: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/rides/{id}" } }
