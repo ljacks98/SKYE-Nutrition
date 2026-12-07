@@ -1,15 +1,14 @@
 import { useEffect, useState } from "react";
 import { updatePassword } from "aws-amplify/auth";
 import { api } from "./api.js";
-import { Form, ROLE_LABEL, when } from "./shared.jsx";
+import { Form, ROLE_LABEL, when } from "./ui.jsx";
 
 const REQUEST_OPTIONS = [
   ["demo", "Full demo: review every view with made-up patients (for teammates and reviewers)"],
-  ["care-manager", "Care manager: refer patients and track their food pickups"],
-  ["food-partner", "Food partner: pack orders and confirm pickups"],
-  ["transport-partner", "Transportation partner: schedule rides and home deliveries"],
-  ["patient", "Patient: see my pickups and pickup code"],
-  ["admin", "Admin: approve other people's access"],
+  ["care-manager", "Care manager or dietitian: match patients to food partners and track pickups"],
+  ["food-partner", "Food partner: check in visitors, confirm referral pickups, send the weekly checklist"],
+  ["patient", "Patient: see my pickup card, food list and recipes"],
+  ["admin", "Admin: Resource health and approving other people's access"],
 ];
 
 // Asks an admin for an account type. Used by new accounts and by people who need a different one.
@@ -20,7 +19,7 @@ export function RequestForm({ me, onSent, exclude }) {
       fields={[
         ["name", "Your name", "text"],
         ["role", "Account type you need", options.map(([, label]) => label)],
-        ["organization", "Clinic, health system, or food partner", "text", { optional: true, placeholder: "Riverbend Dialysis Center" }],
+        ["organization", "Clinic, health system, or food partner", "text", { optional: true, placeholder: "Edgecombe County Health Dept. Pantry" }],
         ["note", "Anything the admin should know", "textarea", { optional: true, placeholder: "My role, who referred me, etc." }],
       ]}
       submitLabel="Send request"
@@ -91,18 +90,20 @@ export function Account({ me }) {
 // Admins approve or decline access requests.
 export function AdminRequests() {
   const [requests, setRequests] = useState(null);
+  const [partners, setPartners] = useState([]);
   const [error, setError] = useState("");
   const [notes, setNotes] = useState({});
+  const [links, setLinks] = useState({}); // which food partner each food partner account works for
   const [messages, setMessages] = useState({});
 
   useEffect(() => {
-    api("/access-requests").then(setRequests).catch((e) => setError(e.message));
+    api("/access-requests").then((d) => { setRequests(d.requests); setPartners(d.partners); }).catch((e) => setError(e.message));
   }, []);
 
   async function decide(r, decision) {
     setMessages((m) => ({ ...m, [r.id]: "" }));
     try {
-      const updated = await api(`/access-requests/${r.id}/decision`, { decision, note: notes[r.id] ?? "" });
+      const updated = await api(`/access-requests/${r.id}/decision`, { decision, note: notes[r.id] ?? "", partnerId: links[r.id] ?? "" });
       setRequests((list) => list.map((x) => (x.id === r.id ? updated : x)));
       if (updated.warning) setMessages((m) => ({ ...m, [r.id]: updated.warning }));
     } catch (e) {
@@ -124,10 +125,19 @@ export function AdminRequests() {
           <li key={r.id} className="ref-card">
             <div className="ref-head"><strong>{r.name}</strong><span className="muted">{when(r.createdAt)}</span></div>
             <p className="ref-meta">
-              {r.email} wants <strong>{ROLE_LABEL[r.role]}</strong> access{r.currentRole ? ` (now ${ROLE_LABEL[r.currentRole].toLowerCase()})` : ""}
+              {r.email} wants <strong>{ROLE_LABEL[r.role] ?? r.role}</strong> access{r.currentRole ? ` (now ${(ROLE_LABEL[r.currentRole] ?? r.currentRole).toLowerCase()})` : ""}
               {r.organization ? `, from ${r.organization}` : ""}.
             </p>
             {r.note && <p className="notes">{r.note}</p>}
+            {r.role === "food-partner" && (
+              <label className="decision-note">
+                Food partner this account works for
+                <select value={links[r.id] ?? ""} onChange={(e) => setLinks((l) => ({ ...l, [r.id]: e.target.value }))}>
+                  <option value="">Choose a partner</option>
+                  {partners.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+            )}
             <label className="decision-note">
               Note to them (needed to decline)
               <input value={notes[r.id] ?? ""} onChange={(e) => setNotes((n) => ({ ...n, [r.id]: e.target.value }))} />
@@ -146,7 +156,7 @@ export function AdminRequests() {
           <ul className="past">
             {decided.map((r) => (
               <li key={r.id}>
-                <strong>{r.name}</strong> {ROLE_LABEL[r.role]}: {r.status} by {r.decidedBy} {r.decidedAt && when(r.decidedAt)}
+                <strong>{r.name}</strong> {ROLE_LABEL[r.role] ?? r.role}: {r.status} by {r.decidedBy} {r.decidedAt && when(r.decidedAt)}
                 {messages[r.id] && <span className="error"> {messages[r.id]}</span>}
               </li>
             ))}

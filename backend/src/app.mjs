@@ -1,114 +1,243 @@
 // TrueMatch API: one Lambda function serves every route.
 // API Gateway has already checked the user's sign-in token before this code runs.
-// This file decides what each kind of account may see and do:
-//   care-manager  - patients, treatment sessions, food referrals, and de-identified results to share with health plans
-//   food-partner  - referrals sent to food partners: accept, pack, and confirm pickup by scanning the patient's code
-//   patient       - their own patient card: pickup details, pickup code, confirm they got their food or report a problem
-//   demo          - a presenting account that can view the app as any of the three (sent in the X-View-As header)
-//   admin         - approves or denies access requests (works alongside any of the above)
-// Anyone can create an account, but a new account sees nothing until an admin approves its access request.
+// TrueMatch matches dialysis patients to food partners that fit their kidney diet, treatment days and location,
+// then confirms they got the food. This file decides what each kind of account may see and do:
+//   care-manager  - Plan or clinic (patients, matches, referrals) and Organization results
+//   admin         - everything a care manager sees, plus Resource health and access requests
+//   food-partner  - their own partner app: check-in, referral codes, this week's status, monthly report
+//   patient       - their own patient card
+//   demo          - a presenting account that can open every view (X-View-As, X-Patient-Id, X-Partner-Id headers)
+// Three rules hold everywhere:
+//   1. Food partners see referral codes, never patient names, conditions or labs, and see a food list only if the
+//      patient opts in.
+//   2. Pantry check-in data lives in its own table and never links to referrals, clinics, plans or health data.
+//   3. When a referral fails, TrueMatch rematches the patient on its own and tells the care manager.
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { CognitoIdentityProviderClient, AdminAddUserToGroupCommand, AdminRemoveUserFromGroupCommand } from "@aws-sdk/client-cognito-identity-provider";
-import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
 import { randomUUID, randomInt } from "node:crypto";
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}), { marshallOptions: { removeUndefinedValues: true } });
 const cognito = new CognitoIdentityProviderClient({});
-const { PATIENTS_TABLE, SESSIONS_TABLE, REFERRALS_TABLE, REQUESTS_TABLE, USER_POOL_ID } = process.env;
+const { PATIENTS_TABLE, SESSIONS_TABLE, REFERRALS_TABLE, REQUESTS_TABLE, PARTNERS_TABLE, PANTRY_TABLE, USER_POOL_ID } = process.env;
 
-// Example alert limits. Have your clinical team set the real values.
+const ROLES = ["care-manager", "food-partner", "patient"];
+const REQUESTABLE = [...ROLES, "demo", "admin"]; // what a person can ask an admin for; demo = see every view
+const OPEN_ROUTES = ["GET /me", "POST /access-requests"]; // usable before an admin approves the account
+const ADMIN_ROUTES = ["GET /access-requests", "POST /access-requests/{id}/decision"];
+
+// Example alert limits for treatment sessions. Have the clinical team set the real values.
 const LIMITS = { highSystolic: 180, lowSystolic: 90, kgAboveDryWeight: 1 };
 
-const ROLES = ["care-manager", "food-partner", "patient", "transport-partner"];
-const REQUESTABLE = [...ROLES, "demo", "admin"]; // what a person can ask an admin for; demo = see every view, for teammates and reviewers
-// Routes anyone signed in may use, even before an admin approves them.
-const OPEN_ROUTES = ["GET /me", "POST /access-requests"];
-const ADMIN_ROUTES = ["GET /access-requests", "POST /access-requests/{id}/decision"];
-// A referral moves along these stops. "issue" and "cancelled" are side exits.
-const STEPS = ["referred", "accepted", "packed", "picked_up", "confirmed"];
-const DEFAULT_PARTNER = "Riverside Community Pantry";
+// ---- Dates, in the clinics' time zone ----
+const TZ = "America/New_York";
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const DAY_NAME = { Mon: "Monday", Tue: "Tuesday", Wed: "Wednesday", Thu: "Thursday", Fri: "Friday", Sat: "Saturday", Sun: "Sunday" };
+const localDate = (when = new Date()) => new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(when));
+const today = () => localDate();
+const dayOf = (iso) => DAYS[(new Date(`${iso}T12:00:00Z`).getUTCDay() + 6) % 7];
+const addDays = (iso, n) => { const d = new Date(`${iso}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const daysBetween = (a, b) => Math.round((Date.parse(`${b}T12:00:00Z`) - Date.parse(`${a}T12:00:00Z`)) / 86400000);
+const weekStart = (iso) => addDays(iso, -DAYS.indexOf(dayOf(iso)));
+const weekOfMonth = (iso) => Math.ceil(Number(iso.slice(8, 10)) / 7);
+const monthName = (iso) => new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-US", { month: "long", timeZone: "UTC" });
 
-// Food partners a care manager can send a referral to. City pantries plus rural options: a food hub, a church pantry,
-// a mobile pantry, a grocery store, a farm stand and a meals program. All made up for the demo; swap in real partners
-// before a pilot. handoff says where the patient gets the food: "clinic" (the partner drops boxes at the dialysis
-// clinic), "partner" (the patient picks up at the partner's place), or "home" (the partner delivers).
-const FOOD_PARTNERS = [
-  { name: "Riverside Community Pantry", type: "Food pantry", area: "City", place: "Downtown", handoff: "clinic",
-    offers: ["Renal-friendly boxes", "Fresh produce", "Shelf-stable staples"], hours: "Drops off at the clinic on treatment days" },
-  { name: "Eastside Food Collective", type: "Food pantry", area: "City", place: "East side", handoff: "clinic",
-    offers: ["Renal-friendly boxes", "Culturally familiar staples"], hours: "Drops off at the clinic on treatment days" },
-  { name: "Harvest Creek Food Hub", type: "Food hub", area: "Rural", place: "Cedar Fork", handoff: "clinic",
-    offers: ["Produce from local farms", "Renal-friendly boxes", "Eggs and fresh meat"], hours: "Drops off at rural clinics twice a week" },
-  { name: "Pine Hollow Church Pantry", type: "Food pantry", area: "Rural", place: "Pine Hollow", handoff: "partner",
-    offers: ["Shelf-stable staples", "Fresh produce in season"], hours: "Tuesday and Friday, 10 AM - 2 PM" },
-  { name: "Back Roads Mobile Pantry", type: "Mobile pantry", area: "Rural", place: "Six small-town stops", handoff: "partner",
-    offers: ["Fresh produce", "Shelf-stable staples", "Dairy"], hours: "A different town each weekday" },
-  { name: "Hollis Crossing Grocery", type: "Grocery store", area: "Rural", place: "Hollis Crossing", handoff: "partner",
-    offers: ["Produce prescription vouchers", "Takes SNAP and EBT", "Low-sodium options"], hours: "Open daily, 7 AM - 9 PM" },
-  { name: "Willow Bend Farm Stand", type: "Farm stand", area: "Rural", place: "Willow Bend", handoff: "partner",
-    offers: ["Fresh produce", "Doubles SNAP dollars on produce"], hours: "Saturdays, 8 AM - 1 PM" },
-  { name: "Countryside Meals Program", type: "Meal delivery", area: "Rural", place: "Delivers across three counties", handoff: "home",
-    offers: ["Ready-to-eat meals", "Medically tailored meals", "For patients who can't cook"], hours: "Delivers weekdays" },
+// ---- Food partners ----
+// Partner details are examples to confirm with each partner. Distances use each partner's location and the patient's ZIP.
+const K = "low potassium", P = "low phosphorus", NA = "low sodium";
+const DIET_LIMITS = [K, P, NA, "fluid limit", "diabetes-friendly"];
+const TAG_LIMITS = [K, P, NA]; // limits a partner can stock for; the others are handled with the food list
+const PANTRY_TYPES = ["Pantry", "Fresh food"]; // pantries and mobile markets: the patient picks their own food
+const BENEFIT_NOTE = "Needs a Medicaid or Medicare meal benefit";
+const PARTNER_CATALOG = [
+  { id: "edgecombe-pantry", name: "Edgecombe County Health Dept. Pantry", type: "Pantry", address: "122 E. St. James St., Tarboro", zip: "27886", lat: 35.897, lon: -77.536, open: ["Mon", "Tue", "Wed", "Thu"], hours: "8 am–5 pm", mode: "pickup", tags: [NA, P, K] },
+  { id: "homestyle-direct", name: "Homestyle Direct", type: "Renal menu", address: "Ships to your home", open: ["Mon", "Tue", "Thu", "Sat"], hours: "by 6 pm", mode: "delivery", tags: [K, P, NA], benefit: true, eligibility: BENEFIT_NOTE },
+  { id: "rfr-tarboro", name: "Ripe for Revival Mobile Market – Tarboro", type: "Fresh food", address: "400 Hope Lodge St., Tarboro", zip: "27886", lat: 35.903, lon: -77.548, open: ["Wed"], hours: "3–4:30 pm", mode: "pickup", tags: [NA, P] },
+  { id: "living-waters", name: "Living Waters Ministries of Pinetops", type: "Pantry", address: "Pinetops", zip: "27864", lat: 35.785, lon: -77.66, open: ["Sat"], weeks: [1, 3], openLabel: "1st & 3rd Sat", hours: "9 am–12 pm", mode: "pickup", tags: [K, P] },
+  { id: "mow-rocky-mount", name: "Meals on Wheels of Rocky Mount", type: "Hot meals", address: "153 N. Church St., Rocky Mount", zip: "27804", open: ["Mon", "Tue", "Wed", "Thu", "Fri"], hours: "11 am–1 pm", mode: "delivery", deliversTo: ["27801", "27803", "27804"], tags: [NA, P], eligibility: "For homebound adults 60+" },
+  { id: "moms-meals", name: "Mom's Meals", type: "Renal menu", address: "Ships to your home", open: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], hours: "by 8 pm", mode: "delivery", tags: [K, P, NA], benefit: true, eligibility: BENEFIT_NOTE },
+  { id: "rfr-basset", name: "Ripe for Revival Mobile Market – Basset Center", type: "Fresh food", address: "Basset Center parking lot, Rocky Mount", zip: "27801", lat: 35.945, lon: -77.785, open: ["Thu"], hours: "3–4:30 pm", mode: "pickup", tags: [NA, P, K] },
+  { id: "hobgood", name: "Hobgood Citizens Group", type: "Pantry", address: "Hobgood", zip: "27843", lat: 36.03, lon: -77.395, open: ["Mon", "Tue", "Wed", "Thu"], hours: "3–6 pm", mode: "pickup", tags: [NA, K] },
 ];
-const partnerNamed = (name) => FOOD_PARTNERS.find((p) => p.name === name);
-// Where the patient picks up the food from this partner.
-const pickupPlaceFor = (partner, patient) =>
-  partner.handoff === "clinic" ? patient.clinic : partner.handoff === "home" ? "Home delivery" : `${partner.name}, ${partner.place}`;
+const isPantry = (partner) => PANTRY_TYPES.includes(partner.type);
 
-// The short survey a patient answers when they confirm pickup. Keys are stored; the screens show the wording.
+// Rough ZIP centers for Edgecombe and Nash counties. Unknown ZIPs skip the distance check.
+const ZIPS = {
+  27886: { town: "Tarboro", lat: 35.897, lon: -77.536 }, 27801: { town: "Rocky Mount", lat: 35.938, lon: -77.79 },
+  27803: { town: "Rocky Mount", lat: 35.925, lon: -77.86 }, 27804: { town: "Rocky Mount", lat: 35.985, lon: -77.845 },
+  27864: { town: "Pinetops", lat: 35.785, lon: -77.66 }, 27819: { town: "Conetoe", lat: 35.815, lon: -77.455 },
+  27843: { town: "Hobgood", lat: 36.03, lon: -77.395 }, 27881: { town: "Speed", lat: 35.968, lon: -77.445 },
+  27852: { town: "Macclesfield", lat: 35.75, lon: -77.67 }, 27809: { town: "Battleboro", lat: 36.045, lon: -77.75 },
+  27891: { town: "Whitakers", lat: 36.103, lon: -77.715 }, 27882: { town: "Spring Hope", lat: 35.945, lon: -78.105 },
+  27856: { town: "Nashville", lat: 35.975, lon: -77.965 }, 27857: { town: "Oak City", lat: 35.965, lon: -77.3 },
+};
+function milesBetween(a, b) {
+  const rad = (d) => (d * Math.PI) / 180;
+  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lon - a.lon) / 2) ** 2;
+  return 3959 * 2 * Math.asin(Math.sqrt(h));
+}
+
+// What a partner can say it has this week, and the pounds a pantry reports to the food bank.
+const CHECKLIST = [
+  { key: "produce", label: "Fresh produce", hint: "like apples, berries, cabbage, green beans, peppers", short: "fresh produce" },
+  { key: "protein", label: "Chicken, turkey or fish", hint: "fresh or frozen, not processed", short: "chicken, turkey or fish" },
+  { key: "eggs", label: "Eggs", short: "eggs" },
+  { key: "grains", label: "White rice, pasta or bread", hint: "white, not whole grain", short: "white rice, pasta or bread" },
+  { key: "canned", label: "No-salt-added canned goods", short: "no-salt-added canned goods" },
+  { key: "crackers", label: "Unsalted crackers or snacks", short: "unsalted crackers or snacks" },
+];
+const POUND_TYPES = [
+  { key: "meat", label: "Meat & poultry", hint: "chicken, pork, fish" },
+  { key: "produce", label: "Produce", hint: "potatoes, apples, greens" },
+  { key: "bread", label: "Bread & bakery" },
+  { key: "dairy", label: "Dairy & eggs" },
+  { key: "frozen", label: "Frozen" },
+  { key: "dry", label: "Dry & canned goods", hint: "rice, pasta, canned vegetables" },
+  { key: "nonfood", label: "Non-food items", hint: "diapers, soap, paper goods" },
+];
+const WEEK_STATUS = ["open", "low", "closed"];
+
+// ---- Food lists: what to choose and what to skip for each diet limit. General examples; the care team sets real limits. ----
+const FOOD_LISTS = {
+  [K]: { choose: ["apples", "berries", "cabbage", "white rice"], skip: ["potatoes", "bananas", "tomatoes"] },
+  [P]: { choose: ["white rice", "fresh chicken or fish"], skip: ["dried beans", "processed cheese", "deli meats", "dark colas", "canned soups"] },
+  "fluid limit": { choose: ["ice chips", "frozen grapes", "cucumber"], skip: ["soups", "popsicles", "gelatin", "watermelon"] },
+  "diabetes-friendly": { choose: ["unsweetened cereals", "fresh berries", "lean chicken"], skip: ["regular soda", "sweet tea", "candy", "white bread"] },
+  [NA]: { choose: ["fresh chicken or fish", "green beans", "unsalted crackers"], skip: ["canned soups", "deli meats", "frozen dinners", "salty snacks"] },
+};
+// A patient's lists: every limit's list without duplicates, then the care team's edits.
+function foodLists(patient) {
+  const lists = { choose: [], skip: [] };
+  for (const limit of patient.dietLimits ?? []) {
+    for (const which of ["choose", "skip"]) for (const item of FOOD_LISTS[limit]?.[which] ?? []) if (!lists[which].includes(item)) lists[which].push(item);
+  }
+  for (const which of ["choose", "skip"]) {
+    const edits = patient.listEdits?.[which] ?? {};
+    lists[which] = lists[which].filter((item) => !(edits.removed ?? []).includes(item));
+    for (const item of edits.added ?? []) if (!lists[which].includes(item)) lists[which].push(item);
+  }
+  return lists;
+}
+
+// ---- Labs and weight gain ----
+const LABS = {
+  potassium: { label: "Potassium", unit: "mEq/L", low: 3.5, high: 5.0 },
+  phosphorus: { label: "Phosphorus", unit: "mg/dL", low: 3.5, high: 5.5 },
+  albumin: { label: "Albumin", unit: "g/dL", low: 3.5, high: 5.0 },
+  weightGain: { label: "Weight gain between treatments", unit: "% of dry weight", high: 3.0 },
+};
+const outBy = (key, value) => {
+  if (value === null || value === undefined) return null;
+  const { low = -Infinity, high } = LABS[key];
+  return value < low ? low - value : value > high ? value - high : 0;
+};
+const labsDrifting = (labs = {}) =>
+  ["potassium", "phosphorus", "albumin"].some((k) => { const [before, after] = labs[k] ?? []; const a = outBy(k, after); return a !== null && a > 0 && a > outBy(k, before); });
+const weightOver = (labs = {}) => (labs.weightGain?.[1] ?? 0) > LABS.weightGain.high;
+const labsInRange = (labs = {}) => ["potassium", "phosphorus", "albumin"].every((k) => outBy(k, labs[k]?.[1]) === 0);
+const labsMeasured = (labs = {}) => ["potassium", "phosphorus", "albumin"].every((k) => typeof labs[k]?.[1] === "number");
+
+// ---- Diagnoses and health plan suggest diet limits and a meal benefit ----
+const CONDITIONS = {
+  dialysis: { label: "Kidney failure on dialysis", limits: [K, P, NA, "fluid limit"] },
+  diabetes: { label: "Diabetes", limits: ["diabetes-friendly"] },
+  hypertension: { label: "High blood pressure", limits: [NA] },
+  cholesterol: { label: "High cholesterol", limits: [] },
+};
+const PLAN_TYPES = ["Medicare Advantage", "Medicaid", "Medicare", "Commercial", "None or unknown"];
+const PLAN_BENEFITS = ["meals", "box", "card"]; // medically tailored meals, healthy food box, grocery allowance card
+function cleanHealth(input) {
+  const list = (value) => (Array.isArray(value) ? value : value ? [value] : []).map(String);
+  return {
+    conditions: [...new Set(list(input.conditions))].filter((c) => c in CONDITIONS),
+    plan: {
+      name: text(input.planName, 80) || undefined,
+      type: PLAN_TYPES.includes(input.planType) ? input.planType : undefined,
+      benefits: [...new Set(list(input.benefits))].filter((b) => PLAN_BENEFITS.includes(b)),
+    },
+  };
+}
+function healthSuggestions(patient) {
+  const h = patient.health;
+  if (!h) return null;
+  const limits = [...new Set(h.conditions.flatMap((c) => CONDITIONS[c].limits))];
+  const plan = h.plan ?? {};
+  return {
+    limitsToAdd: limits.filter((l) => !(patient.dietLimits ?? []).includes(l)),
+    benefit: plan.benefits?.includes("meals") && ["Medicaid", "Medicare", "Medicare Advantage"].includes(plan.type) && !patient.mealBenefit,
+    planHelp: [
+      plan.benefits?.includes("meals") && "Medically tailored meals: the plan lists this benefit. Meals arrive ready to eat, which helps patients who don't cook.",
+      plan.benefits?.includes("card") && "Grocery allowance card: the plan lists this benefit. Spend it on the foods in the Choose list.",
+      plan.benefits?.includes("box") && "Healthy food box: the plan lists this benefit. Ask the plan how to order it.",
+    ].filter(Boolean),
+  };
+}
+
+// ---- Patient survey after pickup ----
 const SURVEY = {
-  pickupEase: ["easy", "manageable", "hard"], // how manageable getting the food was
-  cooking: ["easy", "some", "hard", "none"], // how easy the food was to cook or prepare ("none" = it didn't need cooking)
-  helpful: ["alot", "some", "no"], // whether the food helped them eat for their health
-  rating: [1, 2, 3, 4], // 4 = great, 3 = good, 2 = okay, 1 = not good
-  ride: ["own", "someone", "program", "none"], // how they got to the pickup
+  pickupEase: ["easy", "manageable", "hard"],
+  cooking: ["easy", "some", "hard", "none"],
+  helpful: ["alot", "some", "no"],
+  rating: [1, 2, 3, 4],
+  ride: ["own", "someone", "program", "none"],
   needsRideNext: ["yes", "no", "unsure"],
 };
 function cleanSurvey(input) {
   if (!input || typeof input !== "object") return undefined;
   const pick = (field) => (SURVEY[field].includes(input[field]) ? input[field] : undefined);
   const survey = {
-    pickupEase: pick("pickupEase"),
-    cooking: pick("cooking"),
-    helpful: pick("helpful"),
+    pickupEase: pick("pickupEase"), cooking: pick("cooking"), helpful: pick("helpful"),
     rating: SURVEY.rating.includes(Number(input.rating)) ? Number(input.rating) : undefined,
-    ride: pick("ride"),
-    needsRideNext: pick("needsRideNext"),
-    comment: text(input.comment, 500) || undefined,
+    ride: pick("ride"), needsRideNext: pick("needsRideNext"), comment: text(input.comment, 500) || undefined,
   };
   if (Object.values(survey).every((v) => v === undefined)) return undefined;
   return { ...survey, at: new Date().toISOString() };
 }
 
+// What a patient can report on the Tell us tab. The first four rematch them automatically.
+const TELL_US = {
+  closed: "The place was closed",
+  missing: "They didn't have what I need",
+  diet: "The food was not right for my diet",
+  travel: "I couldn't get there",
+  other: "Something else",
+};
+const REMATCH_ANSWERS = ["closed", "missing", "diet", "travel"];
+
+// ---- Organization results: figures for everyone outside the 20 sample patients. All illustrative. ----
+const BASE = {
+  // confirmed is 66 so the totals match the original demo's "75 of 95" with the 20 sample patients.
+  enrolledOthers: 80, referrals: 78, confirmed: 66, daysToPickup: 2, labsInRange: 24, labsChecked: 50,
+  hospital: { prior: 46, enrolled: 40, notEnrolled: 45 },
+  er: { prior: 60, enrolled: 51, notEnrolled: 58 },
+  missed: { prior: 90, enrolled: 72, notEnrolled: 88 },
+  costPerStay: 15000,
+};
+
 // ---- Small helpers ----
-const reply = (statusCode, data) => ({
-  statusCode,
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify(data),
-});
+const reply = (statusCode, data) => ({ statusCode, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
 const forbidden = () => reply(403, { error: "Your account can't do that." });
-
-// Trims text and caps its length.
+const notFound = (what) => reply(404, { error: `This ${what} doesn't exist. Refresh the page.` });
 const text = (value, max = 100) => String(value ?? "").trim().slice(0, max);
-
-// Reads the given fields as numbers. Returns null unless every one is a number above 0.
+const firstNameOf = (name) => String(name ?? "").split(" ")[0];
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const positiveNumbers = (input, fields) => {
   const nums = Object.fromEntries(fields.map((f) => [f, Number.parseFloat(input[f])]));
   return Object.values(nums).every((n) => Number.isFinite(n) && n > 0) ? nums : null;
 };
-
-// Readings for staff to double-check. These are prompts, not a diagnosis.
-const alertsFor = (session, patient) =>
-  [
-    session.preSystolic >= LIMITS.highSystolic && "High BP before",
-    session.postSystolic < LIMITS.lowSystolic && "Low BP after",
-    session.postWeightKg - patient.dryWeightKg > LIMITS.kgAboveDryWeight && "Above dry weight",
-  ].filter(Boolean);
-
-// Pickup codes skip look-alike characters (0/O, 1/I/L, 2/Z, 5/S, 8/B) so they're easy to read aloud or type.
-const CODE_CHARS = "ACDEFGHJKMNPQRTUVWXY3479";
-const newPickupCode = () => Array.from({ length: 6 }, () => CODE_CHARS[randomInt(CODE_CHARS.length)]).join("");
-const newRef = () => `TM-${randomInt(1000, 10000)}`;
+function cleanPhone(value) {
+  const digits = String(value ?? "").replace(/\D/g, "").replace(/^1(?=\d{10}$)/, "");
+  if (!digits) return "";
+  return digits.length === 10 ? `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}` : null; // null = not a valid US number
+}
+const cleanDays = (value) => DAYS.filter((d) => (Array.isArray(value) ? value : []).includes(d));
+const cleanLimits = (value) => [...new Set((Array.isArray(value) ? value : []).map((l) => text(l, 40).toLowerCase()).filter(Boolean))].slice(0, 12);
+const newCode = (taken) => { let code; do code = `R-${randomInt(1000, 10000)}`; while (taken.has(code)); return code; };
+const alertsFor = (session, patient) => [
+  session.preSystolic >= LIMITS.highSystolic && "High BP before",
+  session.postSystolic < LIMITS.lowSystolic && "Low BP after",
+  patient.dryWeightKg && session.postWeightKg - patient.dryWeightKg > LIMITS.kgAboveDryWeight && "Above dry weight",
+].filter(Boolean);
 
 // Cognito puts group names in the token; API Gateway passes them as "[a b]" or a list.
 function groupsOf(claims) {
@@ -117,29 +246,22 @@ function groupsOf(claims) {
   if (Array.isArray(raw)) return raw;
   return String(raw).replace(/^\[|\]$/g, "").split(/[\s,]+/).filter(Boolean);
 }
-
 function whoIs(event) {
   const claims = event.requestContext.authorizer.jwt.claims;
   const groups = groupsOf(claims);
   const headers = Object.fromEntries(Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
-  // Admins can open every view (care manager, food partner, patient) with the same switcher demo accounts use,
-  // so the person approving access can see what each account type sees. Before real patient data,
-  // narrow this so admins only manage access (least privilege).
+  // Demo and admin accounts can open every view, so presenters and the person approving access see what each account sees.
+  // Before real patient data, narrow this so admins only manage access (least privilege).
   const demo = groups.includes("demo") || groups.includes("admin");
-  const role = demo
-    ? (ROLES.includes(headers["x-view-as"]) ? headers["x-view-as"] : "care-manager")
-    : ROLES.find((r) => groups.includes(r)) ?? null;
+  const role = demo ? (ROLES.includes(headers["x-view-as"]) ? headers["x-view-as"] : "care-manager") : ROLES.find((r) => groups.includes(r)) ?? null;
   return {
-    email: claims.email,
-    sub: claims.sub,
-    username: claims["cognito:username"],
-    demo,
-    admin: groups.includes("admin"),
-    role,
+    email: claims.email, sub: claims.sub, username: claims["cognito:username"], demo, admin: groups.includes("admin"), role,
     demoPatientId: demo ? text(headers["x-patient-id"], 60) : "",
+    demoPartnerId: demo ? text(headers["x-partner-id"], 60) : "",
   };
 }
 
+// ---- Storage ----
 const scanAll = async (TableName) => {
   const items = [];
   let ExclusiveStartKey;
@@ -150,781 +272,890 @@ const scanAll = async (TableName) => {
   } while (ExclusiveStartKey);
   return items;
 };
-const getPatient = async (id) => (await db.send(new GetCommand({ TableName: PATIENTS_TABLE, Key: { id } }))).Item;
-const getReferral = async (id) => (await db.send(new GetCommand({ TableName: REFERRALS_TABLE, Key: { id } }))).Item;
-const saveReferral = (referral) => db.send(new PutCommand({ TableName: REFERRALS_TABLE, Item: referral }));
-const getRequest = async (id) => (await db.send(new GetCommand({ TableName: REQUESTS_TABLE, Key: { id } }))).Item;
-const saveRequest = (request) => db.send(new PutCommand({ TableName: REQUESTS_TABLE, Item: request }));
+const getItem = async (TableName, id) => (await db.send(new GetCommand({ TableName, Key: { id } }))).Item;
+const putItem = (TableName, Item) => db.send(new PutCommand({ TableName, Item }));
+const getPatient = (id) => getItem(PATIENTS_TABLE, id);
+const savePatient = (p) => putItem(PATIENTS_TABLE, p);
+const saveReferral = (r) => putItem(REFERRALS_TABLE, r);
+const getRequest = (id) => getItem(REQUESTS_TABLE, id);
+const saveRequest = (r) => putItem(REQUESTS_TABLE, r);
+const loadPartners = async () => {
+  const items = await scanAll(PARTNERS_TABLE);
+  const order = PARTNER_CATALOG.map((p) => p.id);
+  return items.filter((p) => p.kind === "partner").sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+};
+const loadSettings = async () => ({ responseDays: 3, ...((await getItem(PARTNERS_TABLE, "settings")) ?? {}) });
 
 // The patient record behind a patient login: matched by email, or chosen in the demo switcher.
 async function patientFor(who) {
   if (who.demo) return who.demoPatientId ? getPatient(who.demoPatientId) : undefined;
-  const all = await scanAll(PATIENTS_TABLE);
-  return all.find((p) => p.patientEmail && p.patientEmail.toLowerCase() === String(who.email).toLowerCase());
+  return (await scanAll(PATIENTS_TABLE)).find((p) => p.patientEmail && p.patientEmail.toLowerCase() === String(who.email).toLowerCase());
+}
+// The partner behind a food partner login: set by the admin who approved it, or chosen in the demo switcher.
+async function partnerFor(who) {
+  const id = who.demo ? who.demoPartnerId || PARTNER_CATALOG[0].id : (await getRequest(who.sub))?.partnerId;
+  const partner = id ? await getItem(PARTNERS_TABLE, id) : undefined;
+  return partner?.kind === "partner" ? partner : undefined;
 }
 
-// What a food partner may see: enough to pack and hand over food, and nothing clinical.
-const forPartner = ({ pickupCode, patientId, createdBy, survey, messages, lastReminderAt, ride, ...rest }) => ({
-  ...rest,
-  ride: ride && { kind: ride.kind, status: ride.status, when: ride.when, partner: ride.partner }, // so they know a driver is coming, nothing more
-});
-// What a patient sees about their own referral (they need their own pickup code).
-const forPatient = ({ createdBy, ride, ...rest }) => ({ ...rest, ride: ride && { kind: ride.kind, status: ride.status, when: ride.when, partner: ride.partner, coverage: ride.coverage } });
-
-function advance(referral, status, by, note) {
-  referral.status = status;
-  referral.history = [...(referral.history ?? []), { status, at: new Date().toISOString(), by, note: note || undefined }];
-  return referral;
+// ---- This week's partner status, checklist and reliability ----
+// A partner's status and checklist are for one week; a new week starts Open with nothing checked.
+function weekOf(partner, on = today()) {
+  const start = weekStart(on);
+  return partner.week?.start === start ? partner.week : { start, status: "open", checklist: [] };
+}
+// Score = (pickups + 1) / (referrals + 2), so a new partner starts near 50%.
+const scoreOf = (pickups, referrals) => (pickups + 1) / (referrals + 2);
+function reliability(partner, on = today()) {
+  const c = partner.counts ?? { r60: 0, p60: 0, r30: 0, p30: 0, r20: 0, p20: 0 };
+  const score = scoreOf(c.p60, c.r60);
+  const verified = partner.verifiedAt && daysBetween(localDate(partner.verifiedAt), on) <= 30;
+  let status = "active", note = "";
+  if (c.r30 >= 5 && scoreOf(c.p30, c.r30) < 0.3 && !verified) { status = "recheck"; note = "Hidden from matches"; }
+  else if (c.r20 >= 4 && scoreOf(c.p20, c.r20) < 0.5) { status = "watch"; note = `Dropping: ${c.p20} of ${c.r20} picked up in last 20 days`; }
+  else if (c.r60 < 5) { status = "new"; note = "Fewer than 5 referrals"; }
+  return { score, status, note, counts: c, lastPickup: c.lastPickup ?? null, verifiedAt: partner.verifiedAt ?? null };
+}
+// Outcomes update the counts right away: a referral sent, a pickup confirmed, or a referral that failed after pickup.
+function count(partner, change) {
+  const c = (partner.counts ??= { r60: 0, p60: 0, r30: 0, p30: 0, r20: 0, p20: 0 });
+  if (change === "sent") { c.r60++; c.r30++; c.r20++; }
+  if (change === "picked_up") { c.p60++; c.p30++; c.p20++; c.lastPickup = today(); }
+  if (change === "unpicked") { c.p60 = Math.max(0, c.p60 - 1); c.p30 = Math.max(0, c.p30 - 1); c.p20 = Math.max(0, c.p20 - 1); }
 }
 
-// Which status changes each kind of account may make.
-const MOVES = {
-  "food-partner": { referred: ["accepted"], accepted: ["packed"] },
-  patient: { referred: ["issue"], accepted: ["issue"], packed: ["issue"], picked_up: ["confirmed", "issue"] },
-  "care-manager": { referred: ["cancelled"], accepted: ["cancelled"], packed: ["cancelled"], issue: ["cancelled"] },
-};
-
-// ---- Getting the food home: during the dialysis visit, a ride to the pickup, or home delivery ----
-// Transportation partners (volunteer drivers, ride services, delivery programs) see only what they need to do the trip:
-// first name, address, phone, place and time. Never diagnoses, diet, health plan, messages, or the pickup code.
-const DELIVERY = ["dialysis-visit", "ride", "home-delivery"];
-const TRANSPORT_PARTNERS = ["Demo Volunteer Drivers", "Demo Ride Service"];
-const COVERAGE = ["Health plan benefit", "Program or grant", "Volunteer, no cost"];
-
-// Sets how a referral's food gets home. Returns an error message, or null when it worked.
-function setTransport(referral, patient, body, by) {
-  const delivery = DELIVERY.includes(body.delivery) ? body.delivery : "dialysis-visit";
-  const active = referral.ride && ["requested", "scheduled"].includes(referral.ride.status);
-  if (delivery === "dialysis-visit") {
-    referral.delivery = delivery;
-    if (active) rideStep(referral.ride, "cancelled", by, "Care manager switched to no ride needed.");
-    return null;
+// ---- Matching ----
+// The next day the partner is open that isn't one of the patient's treatment days (any open day if `anyDay`).
+function nextDay(partner, patient, from = today(), anyDay = false) {
+  for (let i = 1; i <= 42; i++) {
+    const date = addDays(from, i);
+    const day = dayOf(date);
+    if (!partner.open.includes(day)) continue;
+    if (partner.weeks && !partner.weeks.includes(weekOfMonth(date))) continue;
+    if (!anyDay && (patient.treatmentDays ?? []).includes(day)) continue;
+    return { date, day: DAY_NAME[day], offset: i };
   }
-  if (!patient.address) return `Add ${patient.name.split(" ")[0]}'s home address first, under Contact and texts.`;
-  if (!TRANSPORT_PARTNERS.includes(body.transportPartner)) return "Choose a transportation partner.";
-  if (!COVERAGE.includes(body.coverage)) return "Choose who pays for the trip.";
-  if (active) rideStep(referral.ride, "cancelled", by, "Replaced by a new request.");
-  referral.delivery = delivery;
-  referral.ride = {
-    kind: delivery === "ride" ? "ride" : "delivery",
-    status: "requested",
-    partner: body.transportPartner,
-    coverage: body.coverage,
-    address: patient.address,
-    phone: patient.phone,
-    history: [{ status: "requested", at: new Date().toISOString(), by }],
-  };
   return null;
 }
+const openLabel = (partner) => `Open ${partner.openLabel ?? partner.open.join(", ")}`;
 
-function rideStep(ride, status, by, note, at = new Date().toISOString()) {
-  ride.status = status;
-  ride.history = [...(ride.history ?? []), { status, at, by, note: note || undefined }];
-  return ride;
+// Every check a partner must pass. Hard reasons always rule a partner out; soft ones may be traded off with "Send anyway".
+function checkPartner(partner, patient, on = today()) {
+  const reasons = [];
+  const add = (key, label, hard) => reasons.push({ key, label, hard });
+  const week = weekOf(partner, on);
+  const home = ZIPS[patient.zip];
+  const miles = partner.mode === "pickup" && home && partner.lat ? milesBetween(home, partner) : null;
+  if ((patient.excluded ?? []).some((x) => x.partnerId === partner.id)) add("failed", "Couldn't fill last time", true);
+  if (partner.open.every((d) => (patient.treatmentDays ?? []).includes(d))) add("treatment", "Open only on treatment days", false);
+  if (miles !== null && miles > 25) add("far", `Too far: about ${Math.round(miles)} miles`, false);
+  if (partner.mode === "delivery" && partner.deliversTo && !partner.deliversTo.includes(patient.zip)) add("zip", `Doesn't deliver to ${patient.zip}`, true);
+  for (const limit of TAG_LIMITS) if ((patient.dietLimits ?? []).includes(limit) && !partner.tags.includes(limit)) add("tag", `No ${limit.replace(" ", "-")} items`, false);
+  if (partner.mode === "pickup" && patient.prefers === "delivery") add("pickupOnly", "Pickup only. Patient needs delivery", false);
+  if (partner.benefit && !patient.mealBenefit) add("benefit", "Needs a meal benefit. Patient has none", true);
+  if (reliability(partner, on).status === "recheck") add("paused", "Paused for a recheck", true);
+  if (week.status === "low") add("low", "Set to Low this week", true);
+  if (week.status === "closed") add("closed", "Closed this week", true);
+  return { reasons, miles, week };
 }
-
-// What a transportation partner sees about a trip.
-const forTransport = (r) => ({
-  id: r.id,
-  ref: r.ref,
-  firstName: r.patientName.split(" ")[0],
-  householdSize: r.householdSize,
-  pickupLocation: r.pickupLocation,
-  pickupWindow: r.pickupWindow,
-  foodPartner: r.partner,
-  foodReady: r.status === "packed", // a delivery can only be confirmed once the box is packed
-  referralStatus: r.status,
-  ride: r.ride,
-});
-
-const cleanCost = (value) => {
-  if (value === undefined || value === null || value === "") return undefined;
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 && n <= 1000 ? Math.round(n * 100) / 100 : null; // null = invalid
+const WORKAROUNDS = {
+  treatment: (partner) => (partner.mode === "delivery" ? "Ask if someone at home can receive it, or if it can come after dialysis." : "Ask if someone can pick up for them."),
+  tag: () => "Use their Choose/Skip list to pick safe items.",
+  pickupOnly: () => "Ask if a family member or neighbor can pick up for them.",
+  far: () => "Check whether they have a ride.",
 };
 
-// ---- Text messages and notes on each pickup ----
-// In the demo, texts are recorded on the referral and shown on the patient's card instead of going to a real phone.
-// To send real texts, register a number in AWS End User Messaging SMS and send from sendText below.
-// Texts never include diagnoses or diet details, since anyone holding the phone can read them.
-const textsOk = (patient) => patient?.textsOk === "Yes" && Boolean(patient.phone);
-
-function cleanPhone(value) {
-  const digits = String(value ?? "").replace(/\D/g, "").replace(/^1(?=\d{10}$)/, "");
-  if (!digits) return "";
-  return digits.length === 10 ? `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}` : null; // null = not a valid US number
+// A partner as a match card: everything the care manager needs to offer it to the patient.
+function matchCard(partner, patient, check, on) {
+  const reliable = reliability(partner, on);
+  const items = CHECKLIST.filter((c) => check.week.checklist?.includes(c.key));
+  const when = nextDay(partner, patient, on) ?? nextDay(partner, patient, on, true);
+  return {
+    partnerId: partner.id, name: partner.name, type: partner.type, pantry: isPantry(partner), mode: partner.mode,
+    openLabel: openLabel(partner), address: partner.address, hours: partner.hours,
+    miles: check.miles === null ? null : Math.max(1, Math.round(check.miles)),
+    eligibility: partner.eligibility ?? null,
+    hasThisWeek: items.map((c) => c.short).join(", "),
+    checklistCount: items.length, score: reliable.score, day: when?.day ?? null, dayOffset: when?.offset ?? 99,
+    misses: check.reasons.map((r) => r.label),
+    workarounds: [...new Set(check.reasons.map((r) => WORKAROUNDS[r.key]?.(partner)).filter(Boolean))],
+  };
+}
+// Rank: no meal benefit needed, reliable (50%+), more on this week's checklist, pickup/delivery preference,
+// closest, soonest open day that isn't a treatment day, then higher score.
+function rank(a, b, patient) {
+  const benefit = (m) => (m.eligibility === BENEFIT_NOTE ? 1 : 0);
+  return benefit(a) - benefit(b)
+    || (b.score >= 0.5) - (a.score >= 0.5)
+    || b.checklistCount - a.checklistCount
+    || (b.mode === patient.prefers) - (a.mode === patient.prefers)
+    || (a.miles ?? 0) - (b.miles ?? 0)
+    || a.dayOffset - b.dayOffset
+    || b.score - a.score;
+}
+// Top matches, the closest options when nothing passes, and why every other partner was ruled out.
+function matchesFor(patient, partners, on = today()) {
+  const checked = partners.map((partner) => ({ partner, check: checkPartner(partner, patient, on) }));
+  const passing = checked.filter((x) => x.check.reasons.length === 0).map((x) => matchCard(x.partner, patient, x.check, on));
+  passing.sort((a, b) => rank(a, b, patient));
+  const close = checked.filter((x) => x.check.reasons.length && x.check.reasons.every((r) => !r.hard)).map((x) => matchCard(x.partner, patient, x.check, on));
+  close.sort((a, b) => a.misses.length - b.misses.length || rank(a, b, patient));
+  const top = passing.slice(0, 3);
+  const shown = new Set(top.map((m) => m.partnerId));
+  return {
+    matches: top,
+    closest: passing.length ? [] : close.slice(0, 3),
+    excluded: checked.filter((x) => x.check.reasons.length && !shown.has(x.partner.id))
+      .map((x) => ({ partnerId: x.partner.id, name: x.partner.name, reasons: x.check.reasons.map((r) => r.label) })),
+  };
 }
 
-// Texts on a referral: what TrueMatch sent and what the patient texted back. Care teams already have their own way to
-// talk with patients, so TrueMatch is not a chat: it only reads 1, 2 and STOP.
-function addMessage(referral, from, via, body, extra = {}, at = new Date().toISOString()) {
-  referral.messages = [...(referral.messages ?? []), { id: randomUUID(), at, from, via, body, ...extra }];
+// ---- Referrals ----
+// A patient's status comes from their latest referral.
+const STATUS_WORD = { offered: "Offered", sent: "Sent", rematched: "Rematched", picked_up: "Picked up", couldnt_fill: "Couldn't fill" };
+const currentReferral = (patientId, referrals) =>
+  referrals.filter((r) => r.patientId === patientId && r.status !== "replaced").sort((a, b) => b.sentAt.localeCompare(a.sentAt))[0];
+function statusOf(referral) {
+  if (!referral) return "offered";
+  if (referral.status === "sent") return referral.rematch ? "rematched" : "sent";
+  if (referral.status === "picked_up") return "picked_up";
+  return "couldnt_fill";
+}
+const whereText = (r) => (r.mode === "delivery" ? `${r.partnerName} brings it to your home` : `${r.partnerName}, ${r.address}`);
+function makeReferral(patient, partner, { code, by, at = new Date().toISOString(), tradeOff, rematch }) {
+  const when = nextDay(partner, patient, localDate(at)) ?? nextDay(partner, patient, localDate(at), true);
+  return {
+    id: randomUUID(), code, patientId: patient.id, patientName: patient.name,
+    partnerId: partner.id, partnerName: partner.name, partnerType: partner.type, mode: partner.mode, address: partner.address,
+    day: when?.day ?? "Next open day", date: when?.date, hours: partner.hours,
+    sentAt: at, sentBy: by, status: "sent", tradeOff: tradeOff?.length ? tradeOff : undefined, rematch,
+    history: [{ status: "sent", at, by }], messages: [],
+  };
+}
+function setStatus(referral, status, by, note, at = new Date().toISOString()) {
+  referral.status = status;
+  referral.outcomeAt = at;
+  referral.outcomeBy = by;
+  if (note) referral.outcomeNote = note;
+  referral.history = [...(referral.history ?? []), { status, at, by, note }];
+}
+
+// ---- Texts ----
+// In the demo, texts are recorded on the referral instead of going to a real phone. To send real texts, register a
+// number in AWS End User Messaging SMS and send from sendText. Texts never mention diagnoses or diet.
+const textsOk = (patient) => patient?.textsOk === "Yes" && Boolean(patient.phone);
+function addMessage(referral, from, body, extra = {}, at = new Date().toISOString()) {
+  referral.messages = [...(referral.messages ?? []), { id: randomUUID(), at, from, via: "text", body, ...extra }];
+}
+const placeText = (r) => (r.mode === "delivery" ? `${r.partnerName} brings your food ${r.day}, ${r.hours}` : `Pick up your food at ${r.partnerName}, ${r.address}, ${r.day}, ${r.hours}`);
+const TEXTS = {
+  sent: (r) => `TrueMatch: ${placeText(r)}. Your code is ${r.code}. Show it at ${r.mode === "delivery" ? "delivery" : "pickup"}. Reply 1 if you can make it or 2 if you can't. Reply STOP to stop texts.`,
+  rematched: (r) => `TrueMatch: We found you a new place. ${placeText(r)}. Your new code is ${r.code}. Reply 1 if you can make it or 2 if you can't.`,
+  reminder: (r) => `TrueMatch reminder: ${placeText(r)}. Your code is ${r.code}. Reply 1 if you can make it or 2 if you can't.`,
+  picked_up: (r) => `TrueMatch: ${r.mode === "delivery" ? "Your food was delivered" : "Thanks for picking up your food"}. Reply 1 if you got everything or 2 if something was wrong.`,
+};
+function sendText(patient, referral, kind, at) {
+  if (!textsOk(patient)) return false;
+  addMessage(referral, "truematch", TEXTS[kind](referral), { kind }, at);
+  return true;
+}
+// A patient's text reply. TrueMatch only reads 1, 2 and STOP; care teams have their own way to talk with patients.
+function handleTextReply(patient, referral, body) {
+  const answer = body.trim().toUpperCase();
+  addMessage(referral, "patient", body.trim());
+  const before = referral.status === "sent";
+  const after = referral.status === "picked_up";
+  if (answer === "STOP") { patient.textsOk = "No"; return "TrueMatch: You won't get any more texts. Your care manager can turn them back on."; }
+  if (answer === "1" && before) { referral.comingConfirmed = new Date().toISOString(); return "TrueMatch: Great, see you then."; }
+  if (answer === "2" && before) { patient.feedback = { answer: "I can't make this pickup (by text)", at: new Date().toISOString() }; return "TrueMatch: Thanks for letting us know. Your care team will reach out."; }
+  if (answer === "1" && after) { referral.gotEverything = true; return "TrueMatch: Thank you! We're glad you got your food."; }
+  if (answer === "2" && after) { patient.feedback = { answer: "Something was wrong with the food (by text)", at: new Date().toISOString() }; return "TrueMatch: Sorry about that. Your care team will follow up."; }
+  return "TrueMatch: This number only reads 1, 2 or STOP. To reach your care team, call your clinic. In an emergency, call 911.";
+}
+
+// ---- Automatic rematch ----
+// The failed partner is ruled out for this patient (it already counts as a referral without a pickup). If another
+// partner fits, it gets a new code right away and the care manager sees "Rematched automatically". If none fits, the
+// patient shows as Couldn't fill with the closest options.
+async function rematch(patient, failed, { by, reason, reporter }) {
+  const at = new Date().toISOString();
+  patient.excluded = [...(patient.excluded ?? []).filter((x) => x.partnerId !== failed.partnerId), { partnerId: failed.partnerId, at }];
+  const partners = await loadPartners();
+  const { matches } = matchesFor(patient, partners);
+  if (!matches.length) return null;
+  const partner = partners.find((p) => p.id === matches[0].partnerId);
+  const taken = new Set((await scanAll(REFERRALS_TABLE)).map((r) => r.code));
+  const referral = makeReferral(patient, partner, {
+    code: newCode(taken), by: "TrueMatch", at,
+    rematch: { fromId: failed.partnerId, from: failed.partnerName, by, reason, reporter },
+  });
+  count(partner, "sent");
+  sendText(patient, referral, "rematched", at);
+  await Promise.all([saveReferral(referral), putItem(PARTNERS_TABLE, partner)]);
   return referral;
 }
 
-// A food partner that delivers (handoff "home") gets delivery wording instead of pickup wording.
-const delivers = (r) => r.handoff === "home";
-const TEXTS = {
-  referred: (r) => delivers(r)
-    ? `TrueMatch: Your care team set up a meal delivery for you from ${r.partner}. We'll text you when it's on the way. Reply STOP to stop texts.`
-    : `TrueMatch: Your care team set up a food pickup for you from ${r.partner}. We'll text you when it's ready. Reply STOP to stop texts.`,
-  packed: (r, place) => delivers(r)
-    ? `TrueMatch: Your food is ready. ${r.partner} delivers it to your home ${r.pickupWindow}. Show the driver your code ${r.pickupCode}. Reply 1 if you'll be home or 2 if you won't.`
-    : `TrueMatch: Your food is ready. Pick it up ${r.pickupWindow} at ${place}. Your code is ${r.pickupCode}. Reply 1 if you'll be there or 2 if you can't make it.`,
-  reminder: (r, place) => delivers(r)
-    ? `TrueMatch reminder: ${r.partner} delivers your food ${r.pickupWindow}. Show the driver your code ${r.pickupCode}. Reply 1 if you'll be home or 2 if you won't.`
-    : `TrueMatch reminder: Your food pickup is ${r.pickupWindow} at ${place}. Your code is ${r.pickupCode}. Reply 1 if you'll be there or 2 if you can't make it.`,
-  picked_up: (r) => delivers(r)
-    ? "TrueMatch: Your food was delivered. Reply 1 if you got everything or 2 if something was wrong."
-    : "TrueMatch: Thanks for picking up your food. Reply 1 if you got everything or 2 if something was wrong.",
-  rideScheduled: (r) => `TrueMatch: Your ride to pick up your food is set for ${r.ride.when}. ${r.ride.partner} will call you before they arrive.`,
-  deliveryScheduled: (r) => `TrueMatch: Your food will be delivered ${r.ride.when} by ${r.ride.partner}. Have your pickup code ready to show the driver.`,
+// ---- What each audience sees ----
+const shortDay = (iso) => new Date(iso).toLocaleDateString("en-US", { weekday: "short", timeZone: TZ });
+const agoText = (iso, on = today()) => { const n = daysBetween(localDate(iso), on); return n <= 0 ? "today" : n === 1 ? "1 day ago" : `${n} days ago`; };
+function referralForStaff(r, settings, on = today()) {
+  if (!r) return null;
+  const waiting = r.status === "sent" && daysBetween(localDate(r.sentAt), on) >= settings.responseDays;
+  return {
+    id: r.id, code: r.code, partnerId: r.partnerId, partnerName: r.partnerName, partnerType: r.partnerType, mode: r.mode, address: r.address,
+    day: r.day, hours: r.hours, status: r.status, sentAt: r.sentAt, sentLabel: `Sent ${shortDay(r.sentAt)}, ${agoText(r.sentAt, on)}`,
+    outcomeAt: r.outcomeAt, outcomeNote: r.outcomeNote, tradeOff: r.tradeOff, rematch: r.rematch,
+    noResponse: waiting ? settings.responseDays : null, messages: r.messages ?? [], survey: r.survey, comingConfirmed: r.comingConfirmed,
+  };
+}
+// Food partners see the code, the day and, only if the patient shares it, the food list. Never a name or health detail.
+function referralForPartner(r, patient) {
+  return {
+    id: r.id, code: r.code, day: r.day, hours: r.hours, mode: r.mode, status: r.status, outcomeAt: r.outcomeAt,
+    lists: patient?.shareList ? foodLists(patient) : null,
+  };
+}
+const patientSummary = (p, referrals) => {
+  const r = currentReferral(p.id, referrals);
+  return { id: p.id, name: p.name, firstName: p.firstName, lastName: p.lastName, status: statusOf(r), feedback: Boolean(p.feedback) };
 };
 
-// Sends a text from TrueMatch if the patient agreed to texts. Returns true when one went out.
-function sendText(patient, referral, kind, at) {
-  if (!textsOk(patient)) return false;
-  // "Your clinic" instead of the clinic's name, which could reveal the patient's condition to anyone who sees the phone.
-  const place = referral.pickupLocation === patient.clinic ? "your clinic" : referral.pickupLocation;
-  addMessage(referral, "truematch", "text", TEXTS[kind](referral, place), { kind }, at);
-  return true;
+// Needs attention: one entry per alert type with the patients it applies to, in list order.
+function needsAttention(patients, referrals, settings, on = today()) {
+  const groups = [
+    ["noResponse", `No partner response in ${settings.responseDays} days`],
+    ["rematched", "Rematched automatically"],
+    ["noMatch", "No new match found"],
+    ["labs", "Labs drifting"],
+    ["weight", "Weight gain over limit"],
+  ].map(([key, label]) => ({ key, label, patients: [] }));
+  const add = (key, p) => groups.find((g) => g.key === key).patients.push({ id: p.id, name: p.name });
+  for (const p of patients) {
+    const r = currentReferral(p.id, referrals);
+    const s = statusOf(r);
+    if (r?.status === "sent" && daysBetween(localDate(r.sentAt), on) >= settings.responseDays) add("noResponse", p);
+    if (s === "rematched") add("rematched", p);
+    if (s === "couldnt_fill") add("noMatch", p);
+    if (labsDrifting(p.labs)) add("labs", p);
+    if (weightOver(p.labs)) add("weight", p);
+  }
+  return groups.filter((g) => g.patients.length);
 }
 
-// A patient's text reply. 1 and 2 mean different things before and after pickup; anything else gets a pointer to the clinic.
-function handleTextReply(referral, body, by) {
-  const answer = body.trim().toUpperCase();
-  addMessage(referral, "patient", "text", body.trim());
-  const beforePickup = ["referred", "accepted", "packed"].includes(referral.status);
-  const afterPickup = referral.status === "picked_up";
-  const handled = (reply) => ({ reply });
-  if (answer === "STOP") return { stop: true, ...handled("TrueMatch: You won't get any more texts. Your care manager can turn them back on.") };
-  if (answer === "1" && beforePickup) {
-    referral.comingConfirmed = new Date().toISOString();
-    return handled("TrueMatch: Great, see you then.");
-  }
-  if (answer === "2" && beforePickup) {
-    advance(referral, "issue", by, "Replied by text: can't make this pickup.");
-    return handled("TrueMatch: Thanks for letting us know. Your care manager will reach out to set up a new time.");
-  }
-  if (answer === "1" && afterPickup) {
-    advance(referral, "confirmed", by, "Confirmed by text.");
-    return handled("TrueMatch: Thank you! We're glad you got your food.");
-  }
-  if (answer === "2" && afterPickup) {
-    advance(referral, "issue", by, "Replied by text: something was wrong with the order.");
-    return handled("TrueMatch: Sorry about that. Your care manager will follow up.");
-  }
-  return { reply: `TrueMatch: This number only reads 1, 2 or STOP. To reach your care team, call your clinic. In an emergency, call 911.` };
-}
-
-// ---- Outcomes a care manager records per patient: the 12 weeks before TrueMatch vs the latest 12 weeks ----
-const OUTCOME_COUNTS = ["hospitalBefore", "hospitalAfter", "erBefore", "erAfter", "missedBefore", "missedAfter"];
-const LAB_STATES = ["in", "out"]; // all key labs in range, or not
-function cleanOutcomes(input) {
-  const out = {};
-  for (const field of OUTCOME_COUNTS) {
-    if (input[field] === undefined || input[field] === "") continue;
-    const n = Number(input[field]);
-    if (!Number.isInteger(n) || n < 0 || n > 365) return null;
-    out[field] = n;
-  }
-  for (const field of ["labsBefore", "labsNow"]) if (LAB_STATES.includes(input[field])) out[field] = input[field];
-  return out;
-}
-
-// ---- Medically tailored food: diagnoses and health plan -> what to choose, what to limit, what the plan may cover ----
-// General guidance for a demo, not a meal plan. The care team and a registered dietitian set each patient's real limits.
-const FOODS = {
-  leanProtein: "Fresh chicken, turkey, fish, and eggs",
-  lowKFruit: "Apples, berries, grapes, and pineapple",
-  lowKVeg: "Cabbage, cauliflower, green beans, peppers, and onions",
-  refinedGrains: "White rice, white bread, pasta, and unsalted crackers",
-  greens: "Spinach and other cooked greens",
-  highKFruit: "Bananas, oranges, melons, and dried fruit",
-  potatoes: "Potatoes and sweet potatoes",
-  tomatoes: "Tomatoes and avocado",
-  wholeGrains: "Oats, brown rice, and other whole grains",
-  beans: "Beans, lentils, and nuts",
-  lowFatDairy: "Low fat milk and yogurt",
-  healthyOil: "Olive or canola oil in place of butter",
-  cheese: "Cheese, especially processed cheese",
-  processedMeat: "Deli meat, hot dogs, bacon, and sausage",
-  cannedMeals: "Canned soup, frozen dinners, and instant noodles",
-  saltySnacks: "Chips, pickles, and other salty snacks",
-  darkCola: "Dark colas and drinks with added phosphate",
-  sweets: "Sweets, sugary drinks, and juice",
-  bigStarch: "Large portions of rice, bread, and pasta",
-  friedFat: "Fried foods, butter, and fatty red meat",
-};
-const CONDITIONS = {
-  dialysis: {
-    label: "Kidney failure on dialysis",
-    tags: ["Low potassium", "Low phosphorus", "Low sodium", "High protein"],
-    choose: ["leanProtein", "lowKFruit", "lowKVeg", "refinedGrains"],
-    limit: ["highKFruit", "potatoes", "tomatoes", "greens", "beans", "wholeGrains", "lowFatDairy", "cheese", "processedMeat", "cannedMeals", "saltySnacks", "darkCola"],
-    note: "Keep fluids within the limit the care team sets, counting soup, ice, and gelatin.",
-  },
-  diabetes: {
-    label: "Diabetes",
-    tags: ["Low added sugar", "Carb controlled"],
-    choose: ["lowKVeg", "greens", "leanProtein", "wholeGrains", "beans", "lowKFruit"],
-    limit: ["sweets", "bigStarch"],
-  },
-  hypertension: {
-    label: "High blood pressure",
-    tags: ["Low sodium"],
-    choose: ["lowKVeg", "greens", "highKFruit", "tomatoes", "wholeGrains", "beans", "lowFatDairy", "leanProtein"],
-    limit: ["cannedMeals", "processedMeat", "saltySnacks"],
-  },
-  cholesterol: {
-    label: "High cholesterol",
-    tags: ["Heart healthy"],
-    choose: ["wholeGrains", "beans", "leanProtein", "healthyOil", "lowKFruit", "lowKVeg"],
-    limit: ["friedFat", "processedMeat", "cheese"],
-  },
-};
-const PLAN_TYPES = ["Medicare Advantage", "Medicaid", "Medicare", "Commercial", "None or unknown"];
-const PLAN_BENEFITS = ["meals", "box", "card"]; // medically tailored meals, healthy food box, grocery allowance card
-
-function cleanHealth(input) {
-  const list = (value) => (Array.isArray(value) ? value : value ? [value] : []).map(String);
+async function patientDetail(patient) {
+  const [referrals, partners, settings] = await Promise.all([scanAll(REFERRALS_TABLE), loadPartners(), loadSettings()]);
+  const on = today();
+  const r = currentReferral(patient.id, referrals);
+  const status = statusOf(r);
+  const showMatches = status === "offered" || status === "couldnt_fill";
+  const matching = matchesFor(patient, partners, on);
   return {
-    conditions: [...new Set(list(input.conditions))].filter((c) => c in CONDITIONS),
-    tailorFood: input.tailorFood === "Yes" ? "Yes" : "No",
-    plan: {
-      name: text(input.planName, 80) || undefined,
-      type: PLAN_TYPES.includes(input.planType) ? input.planType : undefined,
-      benefits: [...new Set(list(input.benefits))].filter((b) => PLAN_BENEFITS.includes(b)),
-    },
+    id: patient.id, name: patient.name, firstName: patient.firstName, lastName: patient.lastName, zip: patient.zip, town: patient.town,
+    treatmentDays: patient.treatmentDays, dietLimits: patient.dietLimits, prefers: patient.prefers, mealBenefit: Boolean(patient.mealBenefit),
+    shareList: Boolean(patient.shareList), phone: patient.phone, textsOk: patient.textsOk ?? "No", patientEmail: patient.patientEmail, dryWeightKg: patient.dryWeightKg,
+    status, feedback: patient.feedback ?? null,
+    referral: referralForStaff(r, settings, on),
+    matches: showMatches ? matching.matches : [],
+    closest: showMatches ? matching.closest : [],
+    excluded: matching.excluded,
+    lists: foodLists(patient), canUndo: (patient.listUndo ?? []).length > 0,
+    labs: patient.labs ?? {},
+    health: patient.health ?? null, suggestions: healthSuggestions(patient),
   };
 }
 
-// Food help the patient's plan may pay for, then the pantry box TrueMatch can always send.
-// `detail` is written for the care team, `forPatient` for the patient's own card.
-function foodOptionsFor(plan = {}) {
-  const name = plan.name || "The health plan";
-  const theirs = plan.name || "Your health plan";
-  const has = (b) => plan.benefits?.includes(b);
-  const options = [];
-  if (has("meals")) options.push({
-    title: "Medically tailored meals",
-    detail: `${name} lists this benefit. Meals are made for the diet and arrive ready to eat, which helps patients who don't cook.`,
-    forPatient: `${theirs} lists this benefit. Meals made for your diet arrive ready to eat. Ask your care manager to set it up.`,
-  });
-  if (has("card")) options.push({
-    title: "Grocery allowance card",
-    detail: `${name} lists this benefit. Spend it on the foods in the choose more list.`,
-    forPatient: `${theirs} lists this benefit. Use it for the foods on your choose more often list.`,
-  });
-  if (has("box")) options.push({
-    title: "Healthy food box",
-    detail: `${name} lists this benefit. Ask for a box that follows the diet needs below.`,
-    forPatient: `${theirs} lists this benefit. Ask your care manager to request a box that fits your diet.`,
-  });
-  options.push({
-    title: "Tailored pantry box",
-    detail: "Send a TrueMatch referral. The food partner packs to the diet needs, and never sees the diagnoses.",
-    forPatient: "Your care manager can send a referral, and the food partner packs to your diet needs. They never see your diagnoses.",
-  });
-  return options;
-}
-
-// The patient's food plan, or null when they haven't asked for tailored food or have no diagnoses recorded.
-// Where conditions disagree (beans help blood pressure but are limited on dialysis), the stricter advice wins.
-function foodPlanFor(patient) {
-  const h = patient?.health;
-  if (!h || h.tailorFood !== "Yes" || !h.conditions?.length) return null;
-  const conditions = h.conditions.map((c) => CONDITIONS[c]).filter(Boolean);
-  const limitIds = [...new Set(conditions.flatMap((c) => c.limit))];
-  const wanted = [...new Set(conditions.flatMap((c) => c.choose))];
-  const chooseIds = wanted.filter((id) => !limitIds.includes(id));
-  const notes = conditions.map((c) => c.note).filter(Boolean);
-  if (chooseIds.length < wanted.length) notes.push("Some foods that help one condition are limited for another, so the stricter advice is shown. Check with the dietitian.");
+// ---- Organization results ----
+async function results() {
+  const [patients, referrals] = await Promise.all([scanAll(PATIENTS_TABLE), scanAll(REFERRALS_TABLE)]);
+  const sent = referrals.filter((r) => r.status !== "replaced");
+  const picked = sent.filter((r) => r.status === "picked_up");
+  const days = [...Array(BASE.confirmed).fill(BASE.daysToPickup), ...picked.map((r) => Math.max(0, daysBetween(localDate(r.sentAt), localDate(r.outcomeAt))))].sort((a, b) => a - b);
+  const measured = patients.filter((p) => labsMeasured(p.labs));
+  const surveys = sent.map((r) => r.survey).filter(Boolean);
+  const tally = (field) => SURVEY[field].map((key) => ({ key, count: surveys.filter((s) => s[field] === key).length }));
   return {
-    tags: [...new Set(conditions.flatMap((c) => c.tags))],
-    choose: chooseIds.map((id) => FOODS[id]),
-    limit: limitIds.map((id) => FOODS[id]),
-    notes,
-    options: foodOptionsFor(h.plan),
+    enrolled: BASE.enrolledOthers + patients.length,
+    referrals: BASE.referrals + sent.length,
+    confirmed: BASE.confirmed + picked.length,
+    medianDays: days.length ? days[Math.floor((days.length - 1) / 2)] : null,
+    labsInRange: BASE.labsInRange + measured.filter((p) => labsInRange(p.labs)).length,
+    labsChecked: BASE.labsChecked + measured.length,
+    hospital: BASE.hospital, er: BASE.er, missed: BASE.missed, costPerStay: BASE.costPerStay,
+    feedback: { responses: surveys.length, pickupEase: tally("pickupEase"), cooking: tally("cooking"), helpful: tally("helpful"), rating: tally("rating"), ride: tally("ride"), needsRideNext: tally("needsRideNext") },
   };
 }
 
-// What travels with a referral to the food partner: diet needs only, no diagnoses and no plan details.
-const dietFor = (patient) => {
-  const plan = foodPlanFor(patient);
-  return plan ? { tags: plan.tags, choose: plan.choose, limit: plan.limit, notes: plan.notes } : undefined;
-};
+// ---- Resource health ----
+const RH_ORDER = { recheck: 0, watch: 1, active: 2, new: 3 };
+function resourceHealth(partners, on = today()) {
+  const rows = partners.map((p) => {
+    const r = reliability(p, on);
+    return {
+      id: p.id, name: p.name, type: p.type, score: r.score, referrals: r.counts.r60, pickups: r.counts.p60,
+      lastPickup: r.lastPickup, lastPickupDays: r.lastPickup ? daysBetween(r.lastPickup, on) : null,
+      status: r.status, note: r.note, verifiedAt: r.verifiedAt ? localDate(r.verifiedAt) : null,
+      counts: r.counts,
+    };
+  }).sort((a, b) => RH_ORDER[a.status] - RH_ORDER[b.status] || b.score - a.score);
+  const alerts = rows.filter((r) => r.status === "recheck" || r.status === "watch").map((r) => ({
+    id: r.id, status: r.status, name: r.name,
+    text: r.status === "recheck"
+      ? `Paused for a recheck: ${r.counts.p30} of ${r.counts.r30} picked up in the last 30 days. Hidden from matches until an admin verifies it.`
+      : `Dropping: ${r.counts.p20} of ${r.counts.r20} picked up in the last 20 days. Still in matches.`,
+  }));
+  return { rows, alerts };
+}
 
-// Care managers see the computed food plan beside the record they entered.
-const withFood = (patient) => ({ ...patient, food: foodPlanFor(patient) });
-
-// Organization results: totals across enrolled patients, never names.
-function organizationFrom(patients, referrals) {
-  const enrolledIds = new Set(referrals.filter((r) => r.status !== "cancelled").map((r) => r.patientId));
-  const tracked = patients.filter((p) => enrolledIds.has(p.id) && p.outcomes && OUTCOME_COUNTS.some((f) => f in p.outcomes));
-  const sum = (field) => tracked.reduce((total, p) => total + (p.outcomes[field] ?? 0), 0);
-  const withLabs = patients.filter((p) => enrolledIds.has(p.id) && p.outcomes?.labsNow);
+// ---- Pantry side: check-ins, pounds and the monthly report. Never joined with referrals. ----
+const visitorsOf = async (partnerId) => (await scanAll(PANTRY_TABLE)).filter((x) => x.kind === "visitor" && x.partnerId === partnerId);
+const poundsOf = async (partnerId) => (await scanAll(PANTRY_TABLE)).filter((x) => x.kind === "pounds" && x.partnerId === partnerId);
+const monthOf = (iso) => iso.slice(0, 7);
+function visitorView(v, on = today()) {
+  const past = (v.visits ?? []).filter((d) => d !== on).sort();
   return {
-    enrolled: enrolledIds.size,
-    tracked: tracked.length,
-    hospital: { before: sum("hospitalBefore"), after: sum("hospitalAfter") },
-    er: { before: sum("erBefore"), after: sum("erAfter") },
-    missed: { before: sum("missedBefore"), after: sum("missedAfter") },
-    labs: {
-      withLabs: withLabs.length,
-      inRangeNow: withLabs.filter((p) => p.outcomes.labsNow === "in").length,
-      inRangeBefore: withLabs.filter((p) => p.outcomes.labsBefore === "in").length,
-    },
+    id: v.id, name: v.name, phone: v.phone, household: v.household, fields: v.fields ?? [],
+    inToday: (v.visits ?? []).includes(on), lastVisit: past.at(-1) ?? null,
+    visitsThisMonth: (v.visits ?? []).filter((d) => monthOf(d) === monthOf(on)).sort(),
   };
 }
-
-// ---- Results to share with health plans: counts and timing only, no names or medical details ----
-function resultsFrom(referrals, patients = []) {
-  const reached = (r, step) => (r.history ?? []).some((h) => h.status === step);
-  const live = referrals.filter((r) => r.status !== "cancelled");
-  const pickedUp = live.filter((r) => reached(r, "picked_up"));
-  const daysToPickup = pickedUp
-    .map((r) => (Date.parse(r.history.find((h) => h.status === "picked_up").at) - Date.parse(r.createdAt)) / 86400000)
-    .sort((a, b) => a - b);
-  const median = daysToPickup.length
-    ? (daysToPickup[Math.floor((daysToPickup.length - 1) / 2)] + daysToPickup[Math.ceil((daysToPickup.length - 1) / 2)]) / 2
-    : null;
-
-  const weekOf = (iso) => {
-    const d = new Date(iso);
-    d.setUTCHours(0, 0, 0, 0);
-    d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7)); // Monday
-    return d.toISOString().slice(0, 10);
+function cleanVisitor(body, existing = {}) {
+  const name = body.name === undefined ? existing.name : text(body.name, 80);
+  const household = body.household === undefined ? existing.household : Number(body.household);
+  if (!name) return { error: "Enter the visitor's name." };
+  if (!Number.isInteger(household) || household < 1 || household > 30) return { error: "Enter how many people are in the household." };
+  const fields = body.fields === undefined ? existing.fields ?? []
+    : (Array.isArray(body.fields) ? body.fields : []).map((f) => ({ name: text(f?.name, 40), value: text(f?.value, 120) })).filter((f) => f.name).slice(0, 10);
+  return { name, household, fields, phone: body.phone === undefined ? existing.phone : text(body.phone, 30) };
+}
+// Month to date for one pantry: counts only. A household counts once per row however many times it visited.
+async function monthlyReport(partner, on = today()) {
+  const [visitors, pounds] = await Promise.all([visitorsOf(partner.id), poundsOf(partner.id)]);
+  const month = monthOf(on);
+  const first = `${month}-01`;
+  const visits = visitors.flatMap((v) => (v.visits ?? []).filter((d) => monthOf(d) === month && d <= on).map((d) => ({ v, d })));
+  const weeks = [];
+  for (let start = weekStart(first); start <= on; start = addDays(start, 7)) weeks.push(start);
+  const sumPounds = (list) => list.reduce((sum, e) => sum + Object.values(e.pounds ?? {}).reduce((a, b) => a + (Number(b) || 0), 0), 0);
+  const inMonth = pounds.filter((e) => weeks.includes(e.weekStart));
+  const stats = (list, poundsList) => {
+    const households = new Map(list.map(({ v }) => [v.id, v.household]));
+    return { households: households.size, individuals: [...households.values()].reduce((a, b) => a + b, 0), visits: list.length, pounds: sumPounds(poundsList) };
   };
-  const weeks = {};
-  for (const r of live) {
-    (weeks[weekOf(r.createdAt)] ??= { referred: 0, pickedUp: 0 }).referred += 1;
-    const pick = (r.history ?? []).find((h) => h.status === "picked_up");
-    if (pick) (weeks[weekOf(pick.at)] ??= { referred: 0, pickedUp: 0 }).pickedUp += 1;
+  return {
+    month: monthName(on), year: on.slice(0, 4), through: on,
+    totals: stats(visits, inMonth),
+    weeks: weeks.map((start) => ({
+      start, end: addDays(start, 6) < on ? addDays(start, 6) : on,
+      ...stats(visits.filter(({ d }) => d >= start && d <= addDays(start, 6)), inMonth.filter((e) => e.weekStart === start)),
+    })),
+    poundsByType: POUND_TYPES.map((t) => ({ key: t.key, label: t.label, pounds: inMonth.reduce((sum, e) => sum + (Number(e.pounds?.[t.key]) || 0), 0) })),
+  };
+}
+async function partnerHome(partner) {
+  const on = today();
+  const [referrals, patients] = await Promise.all([scanAll(REFERRALS_TABLE), scanAll(PATIENTS_TABLE)]);
+  const mine = referrals.filter((r) => r.partnerId === partner.id && r.status !== "replaced").sort((a, b) => b.sentAt.localeCompare(a.sentAt));
+  const patientOf = (r) => patients.find((p) => p.id === r.patientId);
+  const week = weekOf(partner, on);
+  const home = {
+    partner: { id: partner.id, name: partner.name, type: partner.type, pantry: isPantry(partner), mode: partner.mode },
+    today: on, todayLabel: new Date(`${on}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", timeZone: "UTC" }),
+    week: { status: week.status, checklist: week.checklist ?? [], sentAt: week.sentAt ?? null },
+    open: mine.filter((r) => r.status === "sent").map((r) => referralForPartner(r, patientOf(r))),
+    done: mine.filter((r) => r.status !== "sent").slice(0, 20).map((r) => referralForPartner(r, patientOf(r))),
+    checklistItems: CHECKLIST, poundTypes: POUND_TYPES,
+  };
+  if (isPantry(partner)) {
+    const [visitors, pounds] = await Promise.all([visitorsOf(partner.id), poundsOf(partner.id)]);
+    home.checkedInToday = visitors.filter((v) => (v.visits ?? []).includes(on)).length;
+    home.monthVisits = visitors.reduce((n, v) => n + (v.visits ?? []).filter((d) => monthOf(d) === monthOf(on) && d <= on).length, 0);
+    home.monthName = monthName(on);
+    home.week.pounds = pounds.find((e) => e.weekStart === week.start)?.pounds ?? {};
   }
+  return home;
+}
 
-  // Survey answers as counts only. Comments stay out of results because they can name people.
-  const surveys = live.map((r) => r.survey).filter(Boolean);
-  const tally = (field, keys) => keys.map((key) => ({ key, count: surveys.filter((s) => s[field] === key).length }));
-
-  // Trips arranged through TrueMatch: counts and cost only, never addresses or names.
-  const trips = live.filter((r) => r.ride && r.ride.status !== "cancelled");
-  const done = trips.filter((r) => r.ride.status === "completed");
-  const costed = done.filter((r) => typeof r.ride.cost === "number");
-  const transport = {
-    requested: trips.length,
-    completed: done.length,
-    declined: trips.filter((r) => r.ride.status === "declined").length,
-    rides: trips.filter((r) => r.ride.kind === "ride").length,
-    deliveries: trips.filter((r) => r.ride.kind === "delivery").length,
-    pickedUpWithHelp: done.filter((r) => reached(r, "picked_up")).length,
-    averageCost: costed.length ? Math.round((costed.reduce((sum, r) => sum + r.ride.cost, 0) / costed.length) * 100) / 100 : null,
-    totalCost: Math.round(costed.reduce((sum, r) => sum + r.ride.cost, 0) * 100) / 100,
-  };
-
+// ---- Patient card ----
+async function patientCard(patient) {
+  const referrals = await scanAll(REFERRALS_TABLE);
+  const r = currentReferral(patient.id, referrals);
+  const status = statusOf(r);
   return {
-    generatedAt: new Date().toISOString(),
-    organization: organizationFrom(patients, referrals),
-    transport,
-    feedback: {
-      responses: surveys.length,
-      pickupEase: tally("pickupEase", SURVEY.pickupEase),
-      cooking: tally("cooking", SURVEY.cooking),
-      helpful: tally("helpful", SURVEY.helpful),
-      rating: tally("rating", [4, 3, 2, 1]),
-      ride: tally("ride", SURVEY.ride),
-      needsRideNext: tally("needsRideNext", SURVEY.needsRideNext),
-    },
-    funnel: STEPS.map((step) => ({ step, count: live.filter((r) => reached(r, step)).length })),
-    referrals: live.length,
-    pickedUp: pickedUp.length,
-    confirmed: live.filter((r) => reached(r, "confirmed")).length,
-    issues: live.filter((r) => reached(r, "issue")).length,
-    tailored: live.filter((r) => r.diet).length, // referrals packed to a medical diet
-    cancelled: referrals.length - live.length,
-    households: pickedUp.length,
-    people: pickedUp.reduce((sum, r) => sum + (Number(r.householdSize) || 0), 0),
-    medianDaysToPickup: median === null ? null : Math.round(median * 10) / 10,
-    weeks: Object.entries(weeks).sort(([a], [b]) => a.localeCompare(b)).map(([week, v]) => ({ week, ...v })),
-    rows: live
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .map((r) => {
-        const pick = (r.history ?? []).find((h) => h.status === "picked_up");
-        return {
-          ref: r.ref,
-          referredOn: r.createdAt.slice(0, 10),
-          status: r.status,
-          householdSize: r.householdSize,
-          partner: r.partner,
-          daysToPickup: pick ? Math.round(((Date.parse(pick.at) - Date.parse(r.createdAt)) / 86400000) * 10) / 10 : null,
-          rating: r.survey?.rating ?? null,
-          pickupEase: r.survey?.pickupEase ?? null,
-          cooking: r.survey?.cooking ?? null,
-          helpful: r.survey?.helpful ?? null,
-          needsRideNext: r.survey?.needsRideNext ?? null,
-          tailored: Boolean(r.diet),
-          gettingHome: r.ride && r.ride.status !== "cancelled" ? `${r.ride.kind === "ride" ? "Ride" : "Home delivery"}, ${r.ride.status}` : "Dialysis visit",
-        };
-      }),
+    id: patient.id, name: patient.name, firstName: patient.firstName, dietLimits: patient.dietLimits ?? [], shareList: Boolean(patient.shareList),
+    lists: foodLists(patient), status,
+    card: r && r.status === "sent" || r?.status === "picked_up"
+      ? { code: r.code, where: whereText(r), partnerName: r.partnerName, mode: r.mode, day: r.day, hours: r.hours, status: r.status }
+      : null,
+    finding: status === "couldnt_fill",
+    feedback: patient.feedback ?? null,
+    surveyDue: r?.status === "picked_up" && !r.survey, surveyDone: Boolean(r?.survey),
+    texts: r ? { referralId: r.id, messages: r.messages ?? [], on: textsOk(patient), to: textsOk(patient) ? patient.phone.slice(-4) : null } : null,
   };
 }
 
 // ---- Routes ----
 export const handler = async (event) => {
   const who = whoIs(event);
-  const patientId = event.pathParameters?.id;
-  const body = JSON.parse(event.body || "{}");
+  const id = event.pathParameters?.id;
+  let body = {};
+  try { body = JSON.parse(event.body || "{}"); } catch { return reply(400, { error: "That request wasn't readable." }); }
 
   // Audit trail in CloudWatch Logs: who did what, as which role, to which record. No medical details.
-  console.log(JSON.stringify({ audit: event.routeKey, user: who.email, role: who.role, demo: who.demo, id: patientId }));
+  console.log(JSON.stringify({ audit: event.routeKey, user: who.email, role: who.role, demo: who.demo, id }));
 
   if (ADMIN_ROUTES.includes(event.routeKey) && !who.admin) return forbidden();
   if (!who.role && !OPEN_ROUTES.includes(event.routeKey) && !ADMIN_ROUTES.includes(event.routeKey)) {
     return reply(403, { error: "Your account is waiting for an admin to approve it. Request access from the TrueMatch home page." });
   }
   const is = (...roles) => roles.includes(who.role);
+  const staff = () => is("care-manager");
+  const canSeeHealth = who.admin || who.demo;
 
   switch (event.routeKey) {
     case "GET /me": {
-      const me = { email: who.email, role: who.role, demo: who.demo, admin: who.admin };
       const request = await getRequest(who.sub);
+      const me = { email: who.email, name: request?.name || who.email?.split("@")[0], role: who.role, demo: who.demo, admin: who.admin };
       if (request) me.request = { role: request.role, status: request.status, createdAt: request.createdAt, decisionNote: request.decisionNote };
-      if (who.demo) me.demoPatients = (await scanAll(PATIENTS_TABLE)).map((p) => ({ id: p.id, name: p.name })).sort((a, b) => a.name.localeCompare(b.name));
-      if (is("care-manager")) me.foodPartners = FOOD_PARTNERS;
-      if (is("patient")) {
-        const p = await patientFor(who);
-        me.patient = p ? { id: p.id, name: p.name, clinic: p.clinic, householdSize: p.householdSize, food: foodPlanFor(p), textsTo: textsOk(p) ? p.phone.slice(-4) : null } : null;
+      if (who.demo || who.admin) {
+        const [patients, partners] = await Promise.all([scanAll(PATIENTS_TABLE), loadPartners()]);
+        const order = (p) => p.order ?? 999;
+        me.views = {
+          patients: patients.sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name)).map((p) => ({ id: p.id, name: p.name })),
+          partners: partners.map((p) => ({ id: p.id, name: p.name, pantry: isPantry(p) })),
+        };
+        me.healthAlerts = resourceHealth(partners).alerts.length;
       }
+      if (is("food-partner") && !who.demo) { const p = await partnerFor(who); me.partner = p ? { id: p.id, name: p.name } : null; }
+      if (is("patient") && !who.demo) { const p = await patientFor(who); me.patient = p ? { id: p.id, name: p.name } : null; }
       return reply(200, me);
     }
 
-    // -- Patients and treatment sessions: care managers only --
+    // -- Plan or clinic: care managers --
     case "GET /patients": {
-      if (!is("care-manager")) return forbidden();
-      return reply(200, (await scanAll(PATIENTS_TABLE)).map(withFood));
+      if (!staff()) return forbidden();
+      const [patients, referrals, settings] = await Promise.all([scanAll(PATIENTS_TABLE), scanAll(REFERRALS_TABLE), loadSettings()]);
+      const order = (p) => p.order ?? 999;
+      patients.sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name));
+      const on = today();
+      return reply(200, {
+        today: on, weekday: DAY_NAME[dayOf(on)], responseDays: settings.responseDays,
+        patients: patients.map((p) => patientSummary(p, referrals)),
+        attention: needsAttention(patients, referrals, settings, on),
+      });
+    }
+
+    case "GET /patients/{id}": {
+      if (!staff()) return forbidden();
+      const patient = await getPatient(id);
+      return patient ? reply(200, await patientDetail(patient)) : notFound("patient");
     }
 
     case "POST /patients": {
-      if (!is("care-manager")) return forbidden();
-      const nums = positiveNumbers(body, ["dryWeightKg", "householdSize"]);
-      if (!text(body.name) || !nums) return reply(400, { error: "Enter a name, a dry weight above 0, and a household size of at least 1." });
-      if (cleanPhone(body.phone) === null) return reply(400, { error: "Enter a 10-digit mobile number, or leave it blank." });
+      if (!staff()) return forbidden();
+      const firstName = text(body.firstName, 40), lastName = text(body.lastName, 40), zip = text(body.zip, 5);
+      if (!firstName || !lastName) return reply(400, { error: "Enter the patient's first and last name." });
+      if (!/^\d{5}$/.test(zip)) return reply(400, { error: "Enter a 5-digit ZIP code." });
+      const phone = cleanPhone(body.phone);
+      if (phone === null) return reply(400, { error: "Enter a 10-digit mobile number, or leave it blank." });
       const patient = {
-        id: randomUUID(),
-        name: text(body.name),
-        dob: text(body.dob, 10),
-        schedule: text(body.schedule),
-        access: text(body.access),
-        clinic: text(body.clinic),
-        optedIn: body.optedIn === "Yes" ? "Yes" : "No",
+        id: randomUUID(), firstName, lastName, name: `${firstName} ${lastName}`, zip, town: text(body.town, 40) || ZIPS[zip]?.town || "",
+        treatmentDays: cleanDays(body.treatmentDays), dietLimits: cleanLimits(body.dietLimits), prefers: body.prefers === "delivery" ? "delivery" : "pickup",
+        mealBenefit: body.mealBenefit === true, shareList: body.shareList === true,
+        phone: phone || undefined, textsOk: body.textsOk === "Yes" && phone ? "Yes" : "No",
         patientEmail: text(body.patientEmail, 200).toLowerCase() || undefined,
-        phone: cleanPhone(body.phone) || undefined,
-        address: text(body.address, 160) || undefined,
-        community: body.community === "Rural" ? "Rural" : "City",
-        textsOk: body.textsOk === "Yes" && cleanPhone(body.phone) ? "Yes" : "No",
-        dryWeightKg: nums.dryWeightKg,
-        householdSize: Math.round(nums.householdSize),
-        createdBy: who.email,
+        dryWeightKg: Number(body.dryWeightKg) > 0 ? Number(body.dryWeightKg) : undefined,
+        labs: {}, createdBy: who.email, createdAt: new Date().toISOString(),
       };
-      await db.send(new PutCommand({ TableName: PATIENTS_TABLE, Item: patient }));
-      return reply(201, withFood(patient));
+      await savePatient(patient);
+      return reply(201, await patientDetail(patient));
+    }
+
+    // Diet limits, treatment days, pickup or delivery, meal benefit, food list sharing and contact details.
+    case "POST /patients/{id}/profile": {
+      if (!staff()) return forbidden();
+      const patient = await getPatient(id);
+      if (!patient) return notFound("patient");
+      if (body.dietLimits !== undefined) patient.dietLimits = cleanLimits(body.dietLimits);
+      if (body.treatmentDays !== undefined) patient.treatmentDays = cleanDays(body.treatmentDays);
+      if (body.prefers !== undefined) patient.prefers = body.prefers === "delivery" ? "delivery" : "pickup";
+      if (body.mealBenefit !== undefined) patient.mealBenefit = body.mealBenefit === true;
+      if (body.shareList !== undefined) patient.shareList = body.shareList === true;
+      if (body.dryWeightKg !== undefined) patient.dryWeightKg = Number(body.dryWeightKg) > 0 ? Number(body.dryWeightKg) : undefined;
+      if (body.patientEmail !== undefined) patient.patientEmail = text(body.patientEmail, 200).toLowerCase() || undefined;
+      if (body.phone !== undefined || body.textsOk !== undefined) {
+        const phone = body.phone === undefined ? patient.phone ?? "" : cleanPhone(body.phone);
+        if (phone === null) return reply(400, { error: "Enter a 10-digit mobile number, or leave it blank." });
+        const wantsTexts = body.textsOk === undefined ? patient.textsOk === "Yes" : body.textsOk === "Yes";
+        if (wantsTexts && !phone) return reply(400, { error: "Add a mobile number so TrueMatch knows where to send texts." });
+        patient.phone = phone || undefined;
+        patient.textsOk = wantsTexts ? "Yes" : "No";
+      }
+      await savePatient(patient);
+      return reply(200, await patientDetail(patient));
+    }
+
+    // Edits to the Choose and Skip lists. They show on the patient card, the partner screen and the printout.
+    case "POST /patients/{id}/list": {
+      if (!staff()) return forbidden();
+      const patient = await getPatient(id);
+      if (!patient) return notFound("patient");
+      const action = text(body.action, 10);
+      if (action === "undo") {
+        const previous = (patient.listUndo ?? []).pop();
+        if (previous === undefined) return reply(400, { error: "There's nothing to undo." });
+        patient.listEdits = JSON.parse(previous);
+      } else {
+        const which = body.list === "skip" ? "skip" : "choose";
+        const item = text(body.item, 60).toLowerCase();
+        if (!item || !["add", "remove"].includes(action)) return reply(400, { error: "Type a food to add." });
+        patient.listUndo = [...(patient.listUndo ?? []), JSON.stringify(patient.listEdits ?? {})].slice(-20);
+        const edits = (patient.listEdits ??= {});
+        const list = (edits[which] ??= { added: [], removed: [] });
+        list.added ??= []; list.removed ??= [];
+        if (action === "add") { list.removed = list.removed.filter((x) => x !== item); if (!foodLists(patient)[which].includes(item)) list.added.push(item); }
+        else { list.added = list.added.filter((x) => x !== item); if (foodLists(patient)[which].includes(item)) list.removed.push(item); }
+      }
+      await savePatient(patient);
+      return reply(200, await patientDetail(patient));
+    }
+
+    case "POST /patients/{id}/health": {
+      if (!staff()) return forbidden();
+      const patient = await getPatient(id);
+      if (!patient) return notFound("patient");
+      patient.health = { ...cleanHealth(body), updatedAt: new Date().toISOString(), updatedBy: who.email };
+      await savePatient(patient);
+      return reply(200, await patientDetail(patient));
+    }
+
+    // Send a referral to a partner. "anyway" sends to a closest option and records the trade-off.
+    // A care manager's send replaces any open referral and clears the Rematched label and the feedback banner.
+    case "POST /patients/{id}/send": {
+      if (!staff()) return forbidden();
+      const patient = await getPatient(id);
+      if (!patient) return notFound("patient");
+      const [partners, referrals] = await Promise.all([loadPartners(), scanAll(REFERRALS_TABLE)]);
+      const partner = partners.find((p) => p.id === text(body.partnerId, 60));
+      if (!partner) return reply(400, { error: "Choose a food partner from the list." });
+      const check = checkPartner(partner, patient);
+      if (check.reasons.some((r) => r.hard)) return reply(400, { error: `${partner.name} can't take this referral: ${check.reasons.filter((r) => r.hard).map((r) => r.label).join(", ")}.` });
+      if (check.reasons.length && body.anyway !== true) return reply(400, { error: `${partner.name} misses: ${check.reasons.map((r) => r.label).join(", ")}. Talk it over with the patient, then use Send anyway.` });
+      const open = referrals.filter((r) => r.patientId === patient.id && r.status === "sent");
+      for (const r of open) { setStatus(r, "replaced", who.email, "Replaced by a new referral"); await saveReferral(r); }
+      const hasHadOne = referrals.some((r) => r.patientId === patient.id);
+      const taken = new Set(referrals.map((r) => r.code));
+      const code = !hasHadOne && patient.nextCode && !taken.has(patient.nextCode) ? patient.nextCode : newCode(taken);
+      const referral = makeReferral(patient, partner, { code, by: who.email, tradeOff: check.reasons.map((r) => r.label) });
+      count(partner, "sent");
+      sendText(patient, referral, "sent");
+      patient.feedback = undefined;
+      await Promise.all([saveReferral(referral), putItem(PARTNERS_TABLE, partner), savePatient(patient)]);
+      return reply(201, await patientDetail(patient));
     }
 
     case "GET /patients/{id}/sessions": {
-      if (!is("care-manager")) return forbidden();
+      if (!staff()) return forbidden();
       const { Items } = await db.send(new QueryCommand({
-        TableName: SESSIONS_TABLE,
-        KeyConditionExpression: "patientId = :id",
-        ExpressionAttributeValues: { ":id": patientId },
-        ScanIndexForward: false, // newest first
+        TableName: SESSIONS_TABLE, KeyConditionExpression: "patientId = :id", ExpressionAttributeValues: { ":id": id }, ScanIndexForward: false,
       }));
       return reply(200, Items);
     }
 
-    case "POST /patients/{id}/outcomes": {
-      if (!is("care-manager")) return forbidden();
-      const patient = await getPatient(patientId);
-      if (!patient) return reply(404, { error: "This patient doesn't exist. Refresh the patient list." });
-      const outcomes = cleanOutcomes(body);
-      if (!outcomes) return reply(400, { error: "Use whole numbers from 0 to 365 for visits and missed treatments." });
-      patient.outcomes = { ...outcomes, updatedAt: new Date().toISOString(), updatedBy: who.email };
-      await db.send(new PutCommand({ TableName: PATIENTS_TABLE, Item: patient }));
-      return reply(200, withFood(patient));
-    }
-
-    // Mobile number and whether the patient agreed to get pickup texts.
-    case "POST /patients/{id}/contact": {
-      if (!is("care-manager")) return forbidden();
-      const patient = await getPatient(patientId);
-      if (!patient) return reply(404, { error: "This patient doesn't exist. Refresh the patient list." });
-      const phone = cleanPhone(body.phone);
-      if (phone === null) return reply(400, { error: "Enter a 10-digit mobile number, or leave it blank." });
-      if (body.textsOk === "Yes" && !phone) return reply(400, { error: "Add a mobile number so TrueMatch knows where to send texts." });
-      patient.phone = phone || undefined;
-      patient.textsOk = body.textsOk === "Yes" ? "Yes" : "No";
-      if (body.address !== undefined) patient.address = text(body.address, 160) || undefined;
-      if (body.community !== undefined) patient.community = body.community === "Rural" ? "Rural" : "City";
-      await db.send(new PutCommand({ TableName: PATIENTS_TABLE, Item: patient }));
-      return reply(200, withFood(patient));
-    }
-
-    // Diagnoses, health plan, and whether the patient wants food tailored to their health.
-    case "POST /patients/{id}/health": {
-      if (!is("care-manager")) return forbidden();
-      const patient = await getPatient(patientId);
-      if (!patient) return reply(404, { error: "This patient doesn't exist. Refresh the patient list." });
-      const health = cleanHealth(body);
-      if (health.tailorFood === "Yes" && health.conditions.length === 0) {
-        return reply(400, { error: "Check at least one diagnosis so TrueMatch knows how to tailor the food." });
-      }
-      patient.health = { ...health, updatedAt: new Date().toISOString(), updatedBy: who.email };
-      await db.send(new PutCommand({ TableName: PATIENTS_TABLE, Item: patient }));
-      return reply(200, withFood(patient));
-    }
-
     case "POST /patients/{id}/sessions": {
-      if (!is("care-manager")) return forbidden();
-      const patient = await getPatient(patientId);
-      if (!patient) return reply(404, { error: "This patient doesn't exist. Refresh the patient list." });
+      if (!staff()) return forbidden();
+      const patient = await getPatient(id);
+      if (!patient) return notFound("patient");
       const nums = positiveNumbers(body, ["preWeightKg", "postWeightKg", "preSystolic", "postSystolic", "minutes"]);
       if (!nums) return reply(400, { error: "Fill in every number with a value above 0." });
       const session = {
-        patientId,
-        recordedAt: new Date().toISOString(),
-        ...nums,
-        fluidRemovedKg: Number((nums.preWeightKg - nums.postWeightKg).toFixed(1)),
-        notes: text(body.notes, 1000),
-        recordedBy: who.email,
+        patientId: id, recordedAt: new Date().toISOString(), ...nums,
+        fluidRemovedKg: Number((nums.preWeightKg - nums.postWeightKg).toFixed(1)), notes: text(body.notes, 1000), recordedBy: who.email,
       };
       session.alerts = alertsFor(session, patient);
       await db.send(new PutCommand({ TableName: SESSIONS_TABLE, Item: session }));
       return reply(201, session);
     }
 
-    // -- Food referrals --
-    case "GET /referrals": {
-      const all = (await scanAll(REFERRALS_TABLE)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      if (is("care-manager")) return reply(200, all);
-      if (is("food-partner")) return reply(200, all.filter((r) => r.status !== "cancelled").map(forPartner));
-      const me = await patientFor(who);
-      return reply(200, me ? all.filter((r) => r.patientId === me.id).map(forPatient) : []);
-    }
-
-    case "POST /referrals": {
-      if (!is("care-manager")) return forbidden();
-      const patient = await getPatient(text(body.patientId, 60));
-      if (!patient) return reply(404, { error: "This patient doesn't exist. Refresh the patient list." });
-      if (patient.optedIn !== "Yes") return reply(400, { error: `${patient.name} hasn't opted in to food referrals. Record their opt-in first.` });
-      if (!text(body.need) || !text(body.pickupWindow)) return reply(400, { error: "Choose what the household needs and when they'll pick it up." });
-      const foodPartner = partnerNamed(text(body.partner) || DEFAULT_PARTNER);
-      if (!foodPartner) return reply(400, { error: "Choose a food partner from the list." });
-      const referral = advance({
-        id: randomUUID(),
-        ref: newRef(),
-        patientId: patient.id,
-        patientName: patient.name,
-        householdSize: patient.householdSize,
-        need: text(body.need),
-        pickupLocation: text(body.pickupLocation) || pickupPlaceFor(foodPartner, patient),
-        pickupWindow: text(body.pickupWindow),
-        partner: foodPartner.name,
-        partnerType: foodPartner.type,
-        handoff: foodPartner.handoff, // clinic, partner, or home: how the patient gets the food when no trip is arranged
-        notes: text(body.notes, 500),
-        diet: dietFor(patient),
-        pickupCode: newPickupCode(),
-        createdAt: new Date().toISOString(),
-        createdBy: who.email,
-      }, "referred", who.email);
-      const transportError = setTransport(referral, patient, body, who.email);
-      if (transportError) return reply(400, { error: transportError });
-      sendText(patient, referral, "referred");
+    // A pickup reminder text, sent by the care manager.
+    case "POST /referrals/{id}/remind": {
+      if (!staff()) return forbidden();
+      const referral = await getItem(REFERRALS_TABLE, id);
+      if (!referral) return notFound("referral");
+      if (referral.status !== "sent") return reply(400, { error: "Reminders are for referrals that haven't been picked up yet." });
+      const patient = await getPatient(referral.patientId);
+      if (!textsOk(patient)) return reply(400, { error: `${patient?.firstName ?? "This patient"} hasn't agreed to texts.` });
+      sendText(patient, referral, "reminder");
       await saveReferral(referral);
-      return reply(201, referral);
+      return reply(200, await patientDetail(patient));
     }
 
-    case "POST /referrals/{id}/status": {
-      const referral = await getReferral(patientId);
-      if (!referral) return reply(404, { error: "This referral doesn't exist. Refresh the page." });
-      if (is("patient")) {
-        const me = await patientFor(who);
-        if (!me || me.id !== referral.patientId) return reply(404, { error: "This referral doesn't exist. Refresh the page." });
-      }
-      const to = text(body.status, 20);
-      if (!(MOVES[who.role]?.[referral.status] ?? []).includes(to)) {
-        return reply(400, { error: `This referral is ${referral.status.replace("_", " ")}, so it can't be marked ${to.replace("_", " ")}.` });
-      }
-      if (to === "issue" && !text(body.note)) return reply(400, { error: "Say what went wrong so the care manager can follow up." });
-      if (to === "confirmed" && is("patient")) referral.survey = cleanSurvey(body.survey);
-      advance(referral, to, who.email, text(body.note, 500));
-      if (to === "cancelled" && referral.ride && ["requested", "scheduled"].includes(referral.ride.status)) {
-        rideStep(referral.ride, "cancelled", who.email, "Referral cancelled.");
-      }
-      if (to === "packed") sendText(await getPatient(referral.patientId), referral, "packed");
-      await saveReferral(referral);
-      return reply(200, is("food-partner") ? forPartner(referral) : is("patient") ? forPatient(referral) : referral);
-    }
-
-    // The food partner scans or types the code on the patient's card at handoff.
-    // A care manager changes how the food gets home, before pickup.
-    case "POST /referrals/{id}/transport": {
-      if (!is("care-manager")) return forbidden();
-      const referral = await getReferral(patientId);
-      if (!referral) return reply(404, { error: "This referral doesn't exist. Refresh the page." });
-      if (!["referred", "accepted", "packed"].includes(referral.status)) return reply(400, { error: "Transportation can only be changed before pickup." });
-      const transportError = setTransport(referral, await getPatient(referral.patientId), body, who.email);
-      if (transportError) return reply(400, { error: transportError });
-      await saveReferral(referral);
-      return reply(200, referral);
-    }
-
-    // Transportation partners: their trips, newest first. Cancelled trips drop off.
-    case "GET /rides": {
-      if (!is("transport-partner")) return forbidden();
-      const all = await scanAll(REFERRALS_TABLE);
-      return reply(200, all.filter((r) => r.ride && r.ride.status !== "cancelled" && r.status !== "cancelled").map(forTransport));
-    }
-
-    // Transportation partners schedule, decline, finish a ride, or confirm a home delivery with the patient's code.
-    case "POST /rides/{id}": {
-      if (!is("transport-partner")) return forbidden();
-      const referral = await getReferral(patientId);
-      if (!referral?.ride || referral.ride.status === "cancelled") return reply(404, { error: "This trip doesn't exist or was cancelled. Refresh the page." });
-      const ride = referral.ride;
-      const action = text(body.action, 20);
-      const cost = cleanCost(body.cost);
-      if (cost === null) return reply(400, { error: "Enter the trip cost as a dollar amount, or leave it blank." });
-      if (action === "schedule") {
-        if (!["requested", "scheduled"].includes(ride.status)) return reply(400, { error: `This trip is already ${ride.status}.` });
-        const when = text(body.when, 80);
-        if (!when) return reply(400, { error: "Enter the day and time, for example Thursday 11 AM." });
-        ride.when = when;
-        rideStep(ride, "scheduled", who.email);
-        sendText(await getPatient(referral.patientId), referral, ride.kind === "ride" ? "rideScheduled" : "deliveryScheduled");
-      } else if (action === "decline") {
-        if (!["requested", "scheduled"].includes(ride.status)) return reply(400, { error: `This trip is already ${ride.status}.` });
-        if (!text(body.note)) return reply(400, { error: "Say why, so the care manager can find another option." });
-        rideStep(ride, "declined", who.email, text(body.note, 300));
-      } else if (action === "complete") {
-        if (ride.kind !== "ride" || ride.status !== "scheduled") return reply(400, { error: "Only a scheduled ride can be marked done." });
-        ride.cost = cost;
-        rideStep(ride, "completed", who.email);
-      } else if (action === "deliver") {
-        if (ride.kind !== "delivery" || ride.status !== "scheduled") return reply(400, { error: "Schedule the delivery first." });
-        const code = text(body.code, 64).toUpperCase().replace(/^TRUEMATCH:/, "").replace(/[^A-Z0-9]/g, "");
-        if (code !== referral.pickupCode) return reply(400, { error: "That code doesn't match. Ask the patient for the code on their TrueMatch card." });
-        if (referral.status !== "packed") return reply(400, { error: "The food partner hasn't packed this order yet. Confirm the delivery once it's packed." });
-        ride.cost = cost;
-        rideStep(ride, "completed", who.email);
-        advance(referral, "picked_up", who.email, `Delivered home by ${ride.partner}.`);
-        sendText(await getPatient(referral.patientId), referral, "picked_up");
-      } else {
-        return reply(400, { error: "Choose schedule, decline, complete, or deliver." });
-      }
-      await saveReferral(referral);
-      return reply(200, forTransport(referral));
-    }
-
-    // A patient's text reply (1, 2 or STOP). In the demo the Reply buttons on the patient card stand in for texting back;
-    // with real texts, the SMS service would call this. There are no notes or care manager replies: care teams already
-    // have their own way to reach patients.
+    // The patient texting back 1, 2 or STOP. In the demo, buttons stand in for their phone.
     case "POST /referrals/{id}/messages": {
       if (!is("patient")) return forbidden();
-      const referral = await getReferral(patientId);
-      const me = await patientFor(who);
-      if (!referral || !me || me.id !== referral.patientId) return reply(404, { error: "This referral doesn't exist. Refresh the page." });
-      if (body.via !== "text") return reply(400, { error: "TrueMatch only takes text replies: 1, 2 or STOP. To reach your care team, call your clinic." });
-      const message = text(body.body, 160);
-      if (!message) return reply(400, { error: "Reply with 1, 2 or STOP." });
-      if (!textsOk(me)) return reply(400, { error: "Texts are turned off for this patient." });
-      const result = handleTextReply(referral, message, who.email);
-      addMessage(referral, "truematch", "text", result.reply, { kind: "auto" });
-      if (result.stop) {
-        me.textsOk = "No";
-        await db.send(new PutCommand({ TableName: PATIENTS_TABLE, Item: me }));
-      }
-      await saveReferral(referral);
-      return reply(200, forPatient(referral));
-    }
-
-    // A care manager sends a pickup reminder by text.
-    case "POST /referrals/{id}/remind": {
-      if (!is("care-manager")) return forbidden();
-      const referral = await getReferral(patientId);
-      if (!referral) return reply(404, { error: "This referral doesn't exist. Refresh the page." });
-      if (!["referred", "accepted", "packed"].includes(referral.status)) return reply(400, { error: "Reminders are for pickups that haven't happened yet." });
-      const patient = await getPatient(referral.patientId);
-      if (!sendText(patient, referral, "reminder")) return reply(400, { error: `${referral.patientName} hasn't agreed to texts, or has no mobile number on file.` });
-      referral.lastReminderAt = new Date().toISOString();
-      await saveReferral(referral);
-      return reply(200, referral);
-    }
-
-    case "POST /pickup": {
-      if (!is("food-partner")) return forbidden();
-      const code = text(body.code, 64).toUpperCase().replace(/^TRUEMATCH:/, "").replace(/[^A-Z0-9]/g, "");
-      if (code.length !== 6) return reply(400, { error: "Pickup codes are 6 letters and numbers. Check the code on the patient's card." });
-      const match = (await scanAll(REFERRALS_TABLE)).find((r) => r.pickupCode === code);
-      if (!match) return reply(404, { error: `No referral has the code ${code}. Check the code on the patient's card.` });
-      if (["picked_up", "confirmed"].includes(match.status)) return reply(409, { error: `${match.patientName}'s order was already picked up.` });
-      if (!["accepted", "packed"].includes(match.status)) return reply(400, { error: `${match.patientName}'s order isn't ready for pickup yet.` });
-      advance(match, "picked_up", who.email);
-      sendText(await getPatient(match.patientId), match, "picked_up");
-      await saveReferral(match);
-      return reply(200, forPartner(match));
+      const referral = await getItem(REFERRALS_TABLE, id);
+      const patient = await patientFor(who);
+      if (!referral || !patient || referral.patientId !== patient.id) return notFound("referral");
+      const answer = text(body.body, 160);
+      if (!answer) return reply(400, { error: "Type a reply." });
+      if (!textsOk(patient)) return reply(400, { error: "Texts are off for this patient." });
+      addMessage(referral, "truematch", handleTextReply(patient, referral, answer), { kind: "auto" });
+      await Promise.all([saveReferral(referral), savePatient(patient)]);
+      return reply(200, await patientCard(patient));
     }
 
     case "GET /results": {
-      if (!is("care-manager")) return forbidden();
-      const [referrals, patients] = await Promise.all([scanAll(REFERRALS_TABLE), scanAll(PATIENTS_TABLE)]);
-      return reply(200, resultsFrom(referrals, patients));
+      if (!staff()) return forbidden();
+      return reply(200, await results());
     }
 
-    // -- Access requests: anyone signed in can ask; admins decide --
+    // -- Resource health: admins (and demo accounts presenting as an admin) --
+    case "GET /resource-health": {
+      if (!canSeeHealth) return forbidden();
+      const [partners, settings] = await Promise.all([loadPartners(), loadSettings()]);
+      return reply(200, { ...resourceHealth(partners), responseDays: settings.responseDays, today: today() });
+    }
+
+    case "POST /resource-health/{id}/verify": {
+      if (!canSeeHealth) return forbidden();
+      const partner = await getItem(PARTNERS_TABLE, id);
+      if (partner?.kind !== "partner") return notFound("partner");
+      partner.verifiedAt = new Date().toISOString();
+      partner.verifiedBy = who.email;
+      await putItem(PARTNERS_TABLE, partner);
+      const [partners, settings] = await Promise.all([loadPartners(), loadSettings()]);
+      return reply(200, { ...resourceHealth(partners), responseDays: settings.responseDays, today: today() });
+    }
+
+    case "POST /settings": {
+      if (!canSeeHealth) return forbidden();
+      const days = Number(body.responseDays);
+      if (!Number.isInteger(days) || days < 1 || days > 14) return reply(400, { error: "Use a whole number of days from 1 to 14." });
+      const settings = { ...(await loadSettings()), id: "settings", kind: "settings", responseDays: days };
+      await putItem(PARTNERS_TABLE, settings);
+      return reply(200, { responseDays: days });
+    }
+
+    // -- Food partner app --
+    case "GET /partner": {
+      if (!is("food-partner")) return forbidden();
+      const partner = await partnerFor(who);
+      if (!partner) return reply(404, { error: "This account isn't linked to a food partner yet. Ask your TrueMatch admin." });
+      return reply(200, await partnerHome(partner));
+    }
+
+    // Picked up (or Delivered), or Couldn't fill, which rematches the patient automatically.
+    case "POST /partner/referrals/{id}": {
+      if (!is("food-partner")) return forbidden();
+      const partner = await partnerFor(who);
+      const referral = await getItem(REFERRALS_TABLE, id);
+      if (!partner || !referral || referral.partnerId !== partner.id) return notFound("referral");
+      if (referral.status !== "sent") return reply(409, { error: `This referral is already ${STATUS_WORD[statusOf(referral)].toLowerCase()}.` });
+      const action = text(body.action, 20);
+      if (action === "picked_up") {
+        if (body.code !== undefined && text(body.code, 20).replace(/^truematch:/i, "").toUpperCase() !== referral.code) {
+          return reply(400, { error: "That QR code is for a different referral." });
+        }
+        setStatus(referral, "picked_up", who.email, body.code ? "Scanned the patient's QR" : undefined);
+        count(partner, "picked_up");
+        const patient = await getPatient(referral.patientId);
+        if (patient) sendText(patient, referral, "picked_up");
+        await Promise.all([saveReferral(referral), putItem(PARTNERS_TABLE, partner)]);
+        return reply(200, { result: "picked_up", code: referral.code, home: await partnerHome(partner) });
+      }
+      if (action === "couldnt_fill") {
+        setStatus(referral, "couldnt_fill", who.email);
+        await saveReferral(referral);
+        const patient = await getPatient(referral.patientId);
+        if (patient) {
+          await rematch(patient, referral, { by: "partner", reason: "couldn't fill the referral" });
+          await savePatient(patient);
+        }
+        return reply(200, { result: "couldnt_fill", code: referral.code, home: await partnerHome(await getItem(PARTNERS_TABLE, partner.id)) });
+      }
+      return reply(400, { error: "Choose Picked up or Couldn't fill." });
+    }
+
+    // How busy the partner is this week. Low or Closed pauses new referrals.
+    case "POST /partner/week": {
+      if (!is("food-partner")) return forbidden();
+      const partner = await partnerFor(who);
+      if (!partner) return notFound("partner");
+      if (!WEEK_STATUS.includes(body.status)) return reply(400, { error: "Choose Open, Low or Closed." });
+      partner.week = { ...weekOf(partner), status: body.status, statusAt: new Date().toISOString() };
+      await putItem(PARTNERS_TABLE, partner);
+      return reply(200, await partnerHome(partner));
+    }
+
+    // This week's checklist (referral side, used for matching) and pounds (pantry side, for the food bank report).
+    case "POST /partner/week/send": {
+      if (!is("food-partner")) return forbidden();
+      const partner = await partnerFor(who);
+      if (!partner) return notFound("partner");
+      if (!isPantry(partner)) return reply(400, { error: "Meal delivery services only set their status." });
+      const week = weekOf(partner);
+      const checklist = CHECKLIST.map((c) => c.key).filter((k) => (Array.isArray(body.checklist) ? body.checklist : []).includes(k));
+      const pounds = {};
+      for (const t of POUND_TYPES) {
+        const raw = body.pounds?.[t.key];
+        if (raw === undefined || raw === "" || raw === null) continue;
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 0 || n > 100000) return reply(400, { error: `Enter pounds for ${t.label} as a number.` });
+        pounds[t.key] = Math.round(n * 10) / 10;
+      }
+      const sentAt = new Date().toISOString();
+      partner.week = { ...week, checklist, sentAt };
+      await Promise.all([
+        putItem(PARTNERS_TABLE, partner),
+        putItem(PANTRY_TABLE, { id: `pounds#${partner.id}#${week.start}`, kind: "pounds", partnerId: partner.id, weekStart: week.start, pounds, sentAt }),
+      ]);
+      return reply(200, await partnerHome(partner));
+    }
+
+    case "GET /partner/visitors": {
+      if (!is("food-partner")) return forbidden();
+      const partner = await partnerFor(who);
+      if (!partner || !isPantry(partner)) return notFound("pantry");
+      const on = today();
+      const list = (await visitorsOf(partner.id)).map((v) => visitorView(v, on))
+        .sort((a, b) => Number(a.inToday) - Number(b.inToday) || (b.lastVisit ?? "").localeCompare(a.lastVisit ?? "") || a.name.localeCompare(b.name));
+      const here = list.filter((v) => v.inToday);
+      return reply(200, { visitors: list, today: { households: here.length, people: here.reduce((n, v) => n + v.household, 0) } });
+    }
+
+    case "POST /partner/visitors": {
+      if (!is("food-partner")) return forbidden();
+      const partner = await partnerFor(who);
+      if (!partner || !isPantry(partner)) return notFound("pantry");
+      const clean = cleanVisitor(body);
+      if (clean.error) return reply(400, { error: clean.error });
+      const visitor = { id: `visitor#${randomUUID()}`, kind: "visitor", partnerId: partner.id, ...clean, visits: body.checkIn === false ? [] : [today()], createdAt: new Date().toISOString() };
+      await putItem(PANTRY_TABLE, visitor);
+      return reply(201, visitorView(visitor));
+    }
+
+    case "POST /partner/visitors/{id}": {
+      if (!is("food-partner")) return forbidden();
+      const partner = await partnerFor(who);
+      const visitor = await getItem(PANTRY_TABLE, id);
+      if (!partner || visitor?.kind !== "visitor" || visitor.partnerId !== partner.id) return notFound("visitor");
+      const clean = cleanVisitor(body, visitor);
+      if (clean.error) return reply(400, { error: clean.error });
+      Object.assign(visitor, clean);
+      if (body.checkIn === true && !(visitor.visits ?? []).includes(today())) visitor.visits = [...(visitor.visits ?? []), today()];
+      await putItem(PANTRY_TABLE, visitor);
+      return reply(200, visitorView(visitor));
+    }
+
+    case "GET /partner/report": {
+      if (!is("food-partner")) return forbidden();
+      const partner = await partnerFor(who);
+      if (!partner || !isPantry(partner)) return notFound("pantry");
+      return reply(200, { partner: partner.name, ...(await monthlyReport(partner)) });
+    }
+
+    // -- Patient card --
+    case "GET /card": {
+      if (!is("patient")) return forbidden();
+      const patient = await patientFor(who);
+      if (!patient) return reply(404, { error: "Your care team hasn't linked this account to your patient card yet." });
+      return reply(200, await patientCard(patient));
+    }
+
+    case "POST /card/share": {
+      if (!is("patient")) return forbidden();
+      const patient = await patientFor(who);
+      if (!patient) return notFound("patient card");
+      patient.shareList = body.share === true;
+      await savePatient(patient);
+      return reply(200, await patientCard(patient));
+    }
+
+    // "Tell us": the first four answers rematch the patient automatically. "Something else" is feedback only.
+    case "POST /card/tell": {
+      if (!is("patient")) return forbidden();
+      const patient = await patientFor(who);
+      if (!patient) return notFound("patient card");
+      const key = text(body.answer, 20);
+      if (!TELL_US[key]) return reply(400, { error: "Tap one of the answers." });
+      const referrals = await scanAll(REFERRALS_TABLE);
+      const r = currentReferral(patient.id, referrals);
+      if (!r) return reply(400, { error: "Nothing to tell us yet. Your care team will set up your food first." });
+      const at = new Date().toISOString();
+      patient.feedback = { answer: TELL_US[key], key, at };
+      let newReferral = null;
+      if (REMATCH_ANSWERS.includes(key) && ["sent", "picked_up"].includes(r.status)) {
+        const partners = await loadPartners();
+        const partner = partners.find((p) => p.id === r.partnerId);
+        if (r.status === "picked_up" && partner) { count(partner, "unpicked"); await putItem(PARTNERS_TABLE, partner); }
+        r.reported = TELL_US[key];
+        setStatus(r, "failed", "patient", `Patient reported: ${TELL_US[key]}`, at);
+        await saveReferral(r);
+        newReferral = await rematch(patient, r, { by: "patient", reason: TELL_US[key], reporter: patient.firstName });
+        patient.feedback.rematchedTo = newReferral?.partnerName ?? null;
+      }
+      await savePatient(patient);
+      return reply(200, { ...(await patientCard(patient)), told: { answer: TELL_US[key], rematch: REMATCH_ANSWERS.includes(key), newPartner: newReferral?.partnerName ?? null } });
+    }
+
+    case "POST /card/survey": {
+      if (!is("patient")) return forbidden();
+      const patient = await patientFor(who);
+      if (!patient) return notFound("patient card");
+      const r = currentReferral(patient.id, await scanAll(REFERRALS_TABLE));
+      if (r?.status !== "picked_up") return reply(400, { error: "The questions open after your food is picked up." });
+      const survey = cleanSurvey(body.survey);
+      if (!survey) return reply(400, { error: "Tap at least one answer, or skip the questions." });
+      r.survey = survey;
+      await saveReferral(r);
+      return reply(200, await patientCard(patient));
+    }
+
+    // -- Access requests --
     case "POST /access-requests": {
       const role = text(body.role, 20);
       if (!REQUESTABLE.includes(role)) return reply(400, { error: "Choose the kind of account you need." });
       if (!text(body.name)) return reply(400, { error: "Enter your name so the admin knows who's asking." });
-      if (role === who.role) return reply(400, { error: "You already have that kind of account." });
+      if (role === who.role && !who.demo) return reply(400, { error: "You already have that kind of account." });
       if (role === "demo" && who.demo) return reply(400, { error: "You can already see the full demo." });
       const existing = await getRequest(who.sub);
       const request = {
-        id: who.sub,
-        username: who.username,
-        email: who.email,
-        name: text(body.name),
-        role,
-        organization: text(body.organization, 120),
-        note: text(body.note, 500),
-        currentRole: who.role || undefined,
-        status: "pending",
-        createdAt: existing?.status === "pending" ? existing.createdAt : new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        id: who.sub, username: who.username, email: who.email, name: text(body.name), role,
+        organization: text(body.organization, 120), note: text(body.note, 500), currentRole: who.role || undefined,
+        status: "pending", createdAt: existing?.status === "pending" ? existing.createdAt : new Date().toISOString(), updatedAt: new Date().toISOString(),
+        partnerId: existing?.partnerId,
       };
       await saveRequest(request);
       return reply(201, { role: request.role, status: request.status, createdAt: request.createdAt });
     }
 
     case "GET /access-requests": {
-      const all = await scanAll(REQUESTS_TABLE);
+      const [all, partners] = await Promise.all([scanAll(REQUESTS_TABLE), loadPartners()]);
       const rank = (r) => (r.status === "pending" ? 0 : 1);
-      return reply(200, all.sort((a, b) => rank(a) - rank(b) || (b.updatedAt ?? b.createdAt).localeCompare(a.updatedAt ?? a.createdAt)));
+      return reply(200, {
+        requests: all.sort((a, b) => rank(a) - rank(b) || (b.updatedAt ?? b.createdAt).localeCompare(a.updatedAt ?? a.createdAt)),
+        partners: partners.map((p) => ({ id: p.id, name: p.name })),
+      });
     }
 
     case "POST /access-requests/{id}/decision": {
-      const request = await getRequest(patientId);
-      if (!request) return reply(404, { error: "This request doesn't exist. Refresh the page." });
+      const request = await getRequest(id);
+      if (!request) return notFound("request");
       if (request.status !== "pending") return reply(409, { error: `This request was already ${request.status}.` });
       const decision = text(body.decision, 10);
       if (!["approve", "deny"].includes(decision)) return reply(400, { error: "Choose approve or deny." });
       if (decision === "deny" && !text(body.note)) return reply(400, { error: "Say why, so the person knows what to do next." });
       let warning;
       if (decision === "approve") {
+        if (request.role === "food-partner") {
+          const partner = await getItem(PARTNERS_TABLE, text(body.partnerId, 60));
+          if (partner?.kind !== "partner") return reply(400, { error: "Choose which food partner this account works for." });
+          request.partnerId = partner.id;
+        }
         const Username = request.username || request.email;
         await cognito.send(new AdminAddUserToGroupCommand({ UserPoolId: USER_POOL_ID, Username, GroupName: request.role }));
         // One main account type at a time: moving to a new one removes the old one. Admin and demo are added on top.
         if (ROLES.includes(request.role)) {
-          for (const GroupName of ROLES.filter((r) => r !== request.role)) {
+          for (const GroupName of [...ROLES, "transport-partner"].filter((r) => r !== request.role)) {
             await cognito.send(new AdminRemoveUserFromGroupCommand({ UserPoolId: USER_POOL_ID, Username, GroupName })).catch(() => {});
           }
         }
@@ -942,16 +1173,19 @@ export const handler = async (event) => {
       return reply(200, { ...request, warning });
     }
 
-    // Loads made-up demo records. Fixed IDs, so running it again resets them. Demo accounts only.
+    // Reset demo: clears the referral side and the pantry side, then loads the sample data. Demo and admin accounts only.
+    // The site holds made-up data only; before real patient data, remove this route or limit it to a demo copy.
     case "POST /demo/seed": {
       if (!who.demo) return forbidden();
-      const { patients, sessions, referrals } = demoData(who.email);
+      await clearTable(PATIENTS_TABLE); await clearTable(REFERRALS_TABLE); await clearTable(PARTNERS_TABLE); await clearTable(PANTRY_TABLE);
+      await clearTable(SESSIONS_TABLE, (s) => ({ patientId: s.patientId, recordedAt: s.recordedAt }));
+      const data = demoData(who.email);
+      const write = (TableName, items) => Promise.all(items.map((Item) => putItem(TableName, Item)));
       await Promise.all([
-        ...patients.map((Item) => db.send(new PutCommand({ TableName: PATIENTS_TABLE, Item }))),
-        ...sessions.map((Item) => db.send(new PutCommand({ TableName: SESSIONS_TABLE, Item }))),
-        ...referrals.map((Item) => saveReferral(Item)),
+        write(PATIENTS_TABLE, data.patients), write(REFERRALS_TABLE, data.referrals), write(PARTNERS_TABLE, data.partners),
+        write(PANTRY_TABLE, data.pantry), write(SESSIONS_TABLE, data.sessions),
       ]);
-      return reply(200, { patients: patients.length, sessions: sessions.length, referrals: referrals.length });
+      return reply(200, { patients: data.patients.length, referrals: data.referrals.length, partners: data.partners.length - 1, visitors: data.pantry.filter((x) => x.kind === "visitor").length });
     }
 
     default:
@@ -959,145 +1193,164 @@ export const handler = async (event) => {
   }
 };
 
-// ---- Made-up demo records (no real people) ----
-function demoData(by) {
-  const now = Date.now();
-  const day = 86400000;
-  const at = (daysAgo, hour = 10) => {
-    const d = new Date(now - daysAgo * day);
-    d.setUTCHours(hour + 4, 0, 0, 0);
-    return new Date(Math.min(d.getTime(), now - 60000)).toISOString(); // never in the future
-  };
-  const clinics = ["Riverbend Dialysis Center", "Eastgate Kidney Care"];
-  const people = [
-    ["Maya Thompson", "1962-03-14", 71.5, "Mon/Wed/Fri", "Fistula", 4, 0, "Yes"],
-    ["James Carter", "1955-11-02", 84.0, "Tue/Thu/Sat", "Graft", 2, 0, "Yes"],
-    ["Rosa Delgado", "1970-07-21", 66.2, "Mon/Wed/Fri", "Fistula", 5, 1, "Yes"],
-    ["Henry Walker", "1949-01-30", 79.8, "Tue/Thu/Sat", "Catheter", 1, 0, "Yes"],
-    ["Aisha Bello", "1968-09-09", 62.4, "Mon/Wed/Fri", "Graft", 3, 1, "Yes"],
-    ["Tom Nguyen", "1959-05-17", 88.1, "Tue/Thu/Sat", "Fistula", 2, 1, "No"],
-  ];
-  // Made-up 12-week numbers: [hospital stays, ER visits, missed treatments] before -> after, and labs in range before -> now
-  const demoOutcomes = [
-    [2, 1, 3, 1, 4, 1, "out", "in"], [1, 1, 2, 2, 3, 2, "out", "out"], [1, 0, 2, 1, 2, 0, "out", "in"],
-    [2, 1, 1, 1, 5, 2, "in", "in"], [1, 0, 2, 1, 1, 1, "out", "in"], null,
-  ];
-  // Made-up diagnoses and plans: [conditions, wants tailored food, plan name, plan type, plan food benefits]
-  const demoHealth = [
-    [["dialysis", "diabetes"], "Yes", "Demo Advantage Plan", "Medicare Advantage", ["meals", "card"]],
-    [["dialysis", "hypertension"], "Yes", "Demo Medicaid Plan", "Medicaid", ["box"]],
-    [["dialysis", "diabetes", "hypertension"], "Yes", "Demo Advantage Plan", "Medicare Advantage", ["card"]],
-    [["dialysis", "cholesterol"], "Yes", undefined, "Medicare", []],
-    [["dialysis"], "No", "Demo Medicaid Plan", "Medicaid", ["box"]],
-    [["dialysis", "hypertension"], "Yes", undefined, "Commercial", []],
-  ];
-  const patients = people.map(([name, dob, dryWeightKg, schedule, access, householdSize, clinic, optedIn], i) => {
-    const o = demoOutcomes[i];
-    const [conditions, tailorFood, planName, planType, benefits] = demoHealth[i];
-    return {
-      id: `demo-pt-${i + 1}`, name, dob, dryWeightKg, schedule, access, householdSize, clinic: clinics[clinic], optedIn, createdBy: by,
-      phone: `(919) 555-01${String(i + 1).padStart(2, "0")}`, textsOk: i === 3 ? "No" : "Yes", // made-up 555 numbers; Henry prefers calls
-      address: `${100 + i * 12} Demo Street, Durham, NC`, // made-up
-      community: i === 3 || i === 4 ? "Rural" : "City", // Henry and Aisha live out in the country
-      health: { conditions, tailorFood, plan: { name: planName, type: planType, benefits }, updatedAt: new Date(now).toISOString(), updatedBy: by },
-      outcomes: o ? {
-        hospitalBefore: o[0], hospitalAfter: o[1], erBefore: o[2], erAfter: o[3], missedBefore: o[4], missedAfter: o[5],
-        labsBefore: o[6], labsNow: o[7], updatedAt: new Date(now).toISOString(), updatedBy: by,
-      } : undefined,
-    };
-  });
-
-  const sessions = [];
-  const addSessions = (p, rows) => rows.forEach(([daysAgo, pre, post, preSys, postSys, minutes, notes]) => {
-    const s = { patientId: p.id, recordedAt: at(daysAgo, 9), preWeightKg: pre, postWeightKg: post, preSystolic: preSys, postSystolic: postSys, minutes, fluidRemovedKg: Number((pre - post).toFixed(1)), notes, recordedBy: by };
-    s.alerts = alertsFor(s, p);
-    sessions.push(s);
-  });
-  addSessions(patients[0], [[1, 74.6, 72.1, 184, 128, 240, "Reports skipping meals near the end of the month."], [3, 73.9, 71.7, 162, 124, 240, ""], [5, 74.2, 71.9, 158, 120, 225, ""]]);
-  addSessions(patients[1], [[2, 86.3, 84.4, 150, 118, 240, ""], [4, 86.9, 84.6, 148, 86, 240, "Lightheaded after treatment."]]);
-  addSessions(patients[3], [[2, 82.4, 81.2, 170, 122, 210, ""]]);
-
-  const steps = { referred: 0, accepted: 1, packed: 2, picked_up: 3, confirmed: 4 };
-  const order = ["referred", "accepted", "packed", "picked_up", "confirmed"];
-  const needs = ["Renal-friendly food box", "Groceries for the household", "Renal-friendly food box", "Fresh produce bag"];
-  const referrals = [];
-  let confirmedCount = 0;
-  // [patient index, days ago referred, furthest step, days per step, code, extra]
-  const plan = [
-    [0, 33, "confirmed", 2, "MAY3CA"], [1, 31, "confirmed", 3, "JAM4CD"], [2, 29, "confirmed", 2, "RQD7EF"],
-    [3, 26, "confirmed", 4, "HNK9FG"], [4, 24, "picked_up", 3, "AYK3GH"], [0, 19, "confirmed", 2, "MAY4HJ"],
-    [2, 17, "confirmed", 1, "RQD9JK"], [1, 15, "issue", 2, "JAM7KM", "Box was missing the low-potassium items."],
-    [3, 12, "confirmed", 3, "HNK3MN"], [4, 10, "cancelled", 1, "AYK4NP", "Patient moved to a different clinic schedule."],
-    [2, 8, "picked_up", 2, "RQD3PQ"], [3, 5, "accepted", 1, "HNK7QR"], [1, 3, "referred", 0, "JAM9RT"],
-    [0, 2, "packed", 1, "Q7KM4T"],
-  ];
-  plan.forEach(([pi, daysAgo, furthest, perStep, code, extra], n) => {
-    const p = patients[pi];
-    const r = {
-      id: `demo-ref-${n + 1}`, ref: `TM-${1040 + n}`, patientId: p.id, patientName: p.name, householdSize: p.householdSize,
-      // Pickups happen after treatment on one of the patient's own dialysis days.
-      need: needs[n % needs.length], pickupLocation: p.clinic, pickupWindow: `${p.schedule.startsWith("Mon") ? "Wednesday" : "Thursday"} after treatment`,
-      partner: p.community === "Rural" ? "Harvest Creek Food Hub" : p.clinic === clinics[0] ? "Riverside Community Pantry" : "Eastside Food Collective", notes: "",
-      diet: dietFor(p), pickupCode: code, createdAt: at(daysAgo), createdBy: by, history: [],
-    };
-    const last = furthest === "issue" ? steps.picked_up : furthest === "cancelled" ? steps.accepted : steps[furthest];
-    for (let s = 0; s <= last; s++) r.history.push({ status: order[s], at: at(Math.max(daysAgo - s * perStep, 0), 10 + s), by: s === 0 ? by : s <= 3 ? "partner@demo" : "patient@demo" });
-    if (furthest === "issue") r.history.push({ status: "issue", at: at(Math.max(daysAgo - 3 * perStep, 0), 17), by: "patient@demo", note: extra });
-    if (furthest === "cancelled") r.history.push({ status: "cancelled", at: at(daysAgo - 2, 15), by, note: extra });
-    r.status = r.history[r.history.length - 1].status;
-    if (r.status === "confirmed") {
-      // Made-up survey answers so the results page has something to show.
-      // [rating, how they got there, ride next time, getting the food, cooking, helped their diet, comment]
-      const answers = [
-        [4, "own", "no", "easy", "easy", "alot"],
-        [3, "someone", "yes", "manageable", "some", "alot", "Some of the vegetables took too long to cook after treatment."],
-        [4, "program", "no", "easy", "none", "alot"],
-        [2, "none", "yes", "hard", "easy", "some", "Hard to get a ride after treatment."],
-        [4, "someone", "unsure", "manageable", "easy", "alot"],
-        [3, "own", "no", "easy", "hard", "some", "I'm too tired to cook on dialysis days."],
-        [4, "program", "yes", "manageable", "none", "alot"],
-      ];
-      const [rating, ride, needsRideNext, pickupEase, cooking, helpful, comment] = answers[confirmedCount++ % answers.length];
-      r.survey = { pickupEase, cooking, helpful, rating, ride, needsRideNext, comment, at: r.history[r.history.length - 1].at };
-    }
-    referrals.push(r);
-  });
-
-  // Made-up trips: [pickup code, ride or delivery, partner, who pays, status, when, cost].
-  // Rides and deliveries fall on a day off from dialysis (patients are already at the clinic on treatment days),
-  // so their pickup window moves to that day and each trip time sits inside it.
-  const trips = [
-    ["RQD7EF", "ride", "Demo Ride Service", "Health plan benefit", "completed", "Tuesday 11 AM", 22],
-    ["HNK9FG", "delivery", "Demo Volunteer Drivers", "Volunteer, no cost", "completed", "Friday 1 PM", 0],
-    ["HNK3MN", "delivery", "Demo Volunteer Drivers", "Volunteer, no cost", "completed", "Friday 12:30 PM", 0],
-    ["RQD3PQ", "ride", "Demo Ride Service", "Health plan benefit", "completed", "Tuesday 10:30 AM", 18],
-    ["HNK7QR", "delivery", "Demo Volunteer Drivers", "Volunteer, no cost", "scheduled", "Friday 1 PM"],
-    ["JAM9RT", "ride", "Demo Ride Service", "Program or grant", "requested"],
-  ];
-  for (const [code, kind, partner, coverage, status, when, cost] of trips) {
-    const r = referrals.find((x) => x.pickupCode === code);
-    const p = patients.find((x) => x.id === r.patientId);
-    r.pickupWindow = `${p.schedule.startsWith("Mon") ? "Tuesday" : "Friday"} 10 AM - 2 PM`;
-    r.delivery = kind === "ride" ? "ride" : "home-delivery";
-    r.ride = { kind, status: "requested", partner, coverage, address: p.address, phone: p.phone, history: [{ status: "requested", at: r.createdAt, by }] };
-    if (status !== "requested") { r.ride.when = when; rideStep(r.ride, "scheduled", "driver@demo", undefined, r.history[1]?.at ?? r.createdAt); }
-    if (status === "completed") { r.ride.cost = cost; rideStep(r.ride, "completed", "driver@demo", undefined, r.history.find((h) => h.status === "picked_up").at); }
-    if (kind === "delivery" && status === "completed") r.history.find((h) => h.status === "picked_up").note = `Delivered home by ${partner}.`;
+async function clearTable(TableName, keyOf = (item) => ({ id: item.id })) {
+  const items = await scanAll(TableName);
+  for (let i = 0; i < items.length; i += 25) {
+    await Promise.all(items.slice(i, i + 25).map((item) => db.send(new DeleteCommand({ TableName, Key: keyOf(item) }))));
   }
-
-  // Aisha's last pickup came from a rural grocery store that takes produce prescription vouchers, on a day off.
-  const aisha = referrals.find((r) => r.pickupCode === "AYK3GH");
-  Object.assign(aisha, { partner: "Hollis Crossing Grocery", pickupLocation: "Hollis Crossing Grocery, Hollis Crossing", pickupWindow: "Tuesday 10 AM - 2 PM", need: "Fresh produce bag" });
-  for (const r of referrals) Object.assign(r, { partnerType: partnerNamed(r.partner).type, handoff: partnerNamed(r.partner).handoff });
-
-  // Made-up texts, so each pickup's text history has something to show.
-  const historyAt = (r, status) => r.history.find((h) => h.status === status)?.at;
-  for (const r of referrals) {
-    const p = patients.find((x) => x.id === r.patientId);
-    if (!textsOk(p)) continue;
-    sendText(p, r, "referred", r.createdAt);
-    if (historyAt(r, "packed")) sendText(p, r, "packed", historyAt(r, "packed"));
-    if (historyAt(r, "picked_up")) sendText(p, r, "picked_up", historyAt(r, "picked_up"));
-  }
-  return { patients, sessions, referrals };
 }
+
+// ---- Sample data (all fictional), loaded by Reset demo. Dates are relative to today. ----
+function demoData(by) {
+  const on = today();
+  const now = Date.now();
+  const at = (daysAgo, hour = 10) => {
+    const date = addDays(on, -daysAgo);
+    const iso = new Date(`${date}T${String(hour + 5).padStart(2, "0")}:00:00Z`).toISOString(); // clinic hour, roughly
+    return new Date(Math.min(Date.parse(iso), now - 60000)).toISOString(); // never in the future
+  };
+
+  // [name, ZIP, treatment days, diet limits, prefers, meal benefit, shares list, status, partner, code, sent days ago, rematched from]
+  const MWF = ["Mon", "Wed", "Fri"], TTS = ["Tue", "Thu", "Sat"];
+  const rows = [
+    ["Denise Carter", "27886", MWF, [K, P], "pickup", false, false, "offered", null, "R-4821"],
+    ["Marcus Bell", "27801", TTS, [NA, K], "delivery", true, true, "rematched", "homestyle-direct", "R-3319", 1, "moms-meals"],
+    ["Linda Howard", "27801", MWF, [NA, P], "pickup", false, false, "picked_up", "rfr-basset", "R-5590", 14],
+    ["Robert Pittman", "27886", TTS, [K], "delivery", true, true, "sent", "moms-meals", "R-6142", 2],
+    ["Angela Speight", "27804", MWF, [NA, P], "pickup", false, false, "sent", "rfr-basset", "R-2768", 5],
+    ["James Battle", "27864", MWF, [K], "pickup", false, false, "picked_up", "living-waters", "R-1935", 16],
+    ["Gloria Knight", "27819", TTS, [K, P], "pickup", true, true, "picked_up", "moms-meals", "R-7204", 15],
+    ["Terrence Bullock", "27843", MWF, [NA], "pickup", false, false, "sent", "hobgood", "R-4417", 1],
+    ["Patricia Whitaker", "27804", TTS, [NA, P], "delivery", false, true, "picked_up", "mow-rocky-mount", "R-8853", 18],
+    ["Willie Joyner", "27881", MWF, [K, NA], "pickup", false, false, "picked_up", "hobgood", "R-3062", 13],
+    ["Dorothy Staton", "27852", TTS, [P], "delivery", true, true, "sent", "moms-meals", "R-6690", 4],
+    ["Harold Barnes", "27809", MWF, [K, P], "delivery", true, false, "offered", null, "R-2519"],
+    ["Shirley Mayo", "27886", TTS, [NA], "pickup", false, true, "picked_up", "edgecombe-pantry", "R-9146", 20],
+    ["Curtis Wiggins", "27801", MWF, [P], "pickup", false, false, "rematched", "living-waters", "R-5390", 1, "rfr-basset"],
+    ["Brenda Lynch", "27864", TTS, [K], "delivery", true, true, "picked_up", "moms-meals", "R-7781", 17],
+    ["Earl Dancy", "27843", MWF, [NA, K], "delivery", true, true, "sent", "moms-meals", "R-1408", 2],
+    ["Yvonne Hines", "27819", TTS, [NA, K, P], "pickup", true, true, "picked_up", "moms-meals", "R-6023", 14],
+    ["Calvin Moye", "27852", MWF, [K, P], "pickup", false, false, "offered", null, "R-8297"],
+    ["Rosa Ruffin", "27886", TTS, [NA, P], "pickup", false, false, "picked_up", "edgecombe-pantry", "R-3654", 12],
+    ["Leon Pender", "27804", MWF, [P, NA], "pickup", false, false, "sent", "rfr-basset", "R-4960", 6],
+  ];
+  // Week 0 -> week 4: potassium, phosphorus, albumin, weight gain (%). null = not measured yet.
+  const labs = [
+    [[5.8, 4.8], [6.4, 5.3], [3.2, 3.6], [3.9, 2.7]], [[5.4, 5.6], [5.9, 6.1], [3.4, 3.3], [3.6, 3.8]],
+    [[5.2, 4.9], [6.0, 5.7], [3.3, 3.5], [3.4, 2.9]], [[5.9, null], [5.8, null], [3.1, null], [4.1, null]],
+    [[5.3, null], [6.2, null], [3.4, null], [3.7, null]], [[5.6, 4.7], [6.0, 5.2], [3.3, 3.6], [3.5, 2.8]],
+    [[5.5, 4.9], [6.1, 5.4], [3.4, 3.7], [3.8, 2.9]], [[5.4, null], [5.9, null], [3.4, null], [3.2, null]],
+    [[5.0, 4.8], [6.3, 5.8], [3.2, 3.4], [4.0, 3.3]], [[5.7, 4.9], [5.6, 5.1], [3.5, 3.7], [3.6, 2.6]],
+    [[5.6, null], [6.3, null], [3.2, null], [3.3, null]], [[5.8, null], [6.0, null], [3.3, null], [4.2, null]],
+    [[5.1, 4.7], [5.9, 5.3], [3.6, 3.8], [3.1, 2.5]], [[5.2, 5.4], [5.8, 6.2], [3.4, 3.2], [3.4, 3.7]],
+    [[6.0, 4.9], [5.4, 5.2], [3.3, 3.6], [3.7, 2.9]], [[5.5, null], [5.7, null], [3.4, null], [3.9, null]],
+    [[5.9, 5.2], [6.5, 5.8], [3.0, 3.3], [4.4, 3.4]], [[6.1, null], [6.6, null], [3.1, null], [4.0, null]],
+    [[5.3, 4.8], [6.1, 5.4], [3.5, 3.7], [3.5, 2.7]], [[5.2, null], [6.4, null], [3.3, null], [3.6, null]],
+  ];
+
+  // Partners: the catalog plus this week's status and checklist and 60-day reliability counts.
+  const thisWeek = weekStart(on), lastWeek = addDays(thisWeek, -7);
+  const checklists = { "rfr-tarboro": ["produce"], "living-waters": ["protein", "eggs", "canned"], "rfr-basset": ["produce", "eggs"] };
+  // [referrals, pickups] over 60, 30 and 20 days, and days since the last confirmed pickup
+  const counts = {
+    "rfr-tarboro": [8, 1, 6, 0, 4, 0, 30], "rfr-basset": [13, 7, 9, 4, 6, 2, 14], "moms-meals": [26, 24, 14, 13, 9, 8, 8],
+    "homestyle-direct": [14, 13, 8, 7, 5, 5, 8], "living-waters": [12, 11, 6, 6, 4, 4, 8], "edgecombe-pantry": [12, 7, 6, 4, 4, 3, 12],
+    hobgood: [9, 5, 5, 3, 4, 2, 13], "mow-rocky-mount": [2, 2, 2, 2, 1, 1, 9],
+  };
+  const partners = PARTNER_CATALOG.map((p) => {
+    const [r60, p60, r30, p30, r20, p20, lastDays] = counts[p.id];
+    return {
+      ...p, kind: "partner",
+      week: { start: thisWeek, status: "open", checklist: checklists[p.id] ?? [], sentAt: checklists[p.id] ? at(0, 9) : undefined },
+      counts: { r60, p60, r30, p30, r20, p20, lastPickup: addDays(on, -lastDays) },
+    };
+  });
+  partners.push({ id: "settings", kind: "settings", responseDays: 3 });
+  const partnerById = Object.fromEntries(partners.map((p) => [p.id, p]));
+
+  const patients = [], referrals = [], sessions = [];
+  const answers = [
+    [4, "own", "no", "easy", "easy", "alot"], [3, "someone", "yes", "manageable", "some", "alot", "Some of the vegetables took too long to cook after treatment."],
+    [4, "program", "no", "easy", "none", "alot"], [2, "none", "yes", "hard", "easy", "some", "Hard to get a ride after treatment."],
+    [4, "someone", "unsure", "manageable", "easy", "alot"], [3, "own", "no", "easy", "hard", "some", "I'm too tired to cook on dialysis days."],
+    [4, "program", "yes", "manageable", "none", "alot"],
+  ];
+  let surveyed = 0;
+  rows.forEach(([name, zip, days, limits, prefers, benefit, share, status, partnerId, code, sentAgo, fromId], i) => {
+    const [firstName, lastName] = name.split(" ");
+    const [k, ph, alb, wg] = labs[i];
+    const patient = {
+      id: `demo-pt-${i + 1}`, order: i, firstName, lastName, name, zip, town: ZIPS[zip].town, treatmentDays: days, dietLimits: limits,
+      prefers, mealBenefit: benefit, shareList: share, labs: { potassium: k, phosphorus: ph, albumin: alb, weightGain: wg },
+      phone: `(252) 555-02${String(i + 10)}`, textsOk: i % 4 === 3 ? "No" : "Yes", dryWeightKg: 62 + ((i * 7) % 28),
+      createdBy: by, createdAt: at(30), excluded: fromId ? [{ partnerId: fromId, at: at(sentAgo + 1, 15) }] : [],
+    };
+    if (status === "offered") patient.nextCode = code;
+    if (i === 0) patient.health = { conditions: ["dialysis"], plan: { type: "None or unknown", benefits: [] }, updatedAt: at(30), updatedBy: by };
+    if (i === 1) patient.health = { conditions: ["dialysis", "hypertension"], plan: { name: "Demo Medicaid Plan", type: "Medicaid", benefits: ["meals"] }, updatedAt: at(30), updatedBy: by };
+    patients.push(patient);
+    if (i < 6) for (const [n, pre, post, sys] of [[3, 2.9, 0.4, 152], [1, 2.4, 0.2, 168]]) {
+      const dry = patient.dryWeightKg;
+      const s = { patientId: patient.id, recordedAt: at(n, 7), preWeightKg: dry + pre, postWeightKg: dry + post, preSystolic: sys, postSystolic: sys - 24, minutes: 240, notes: "", recordedBy: by };
+      s.fluidRemovedKg = Number((s.preWeightKg - s.postWeightKg).toFixed(1));
+      s.alerts = alertsFor(s, patient);
+      sessions.push(s);
+    }
+    if (!partnerId) return;
+    const partner = partnerById[partnerId];
+    const sentAt = at(sentAgo, 11);
+    const referral = makeReferral(patient, partner, { code, by, at: sentAt });
+    referral.id = `demo-ref-${i + 1}`;
+    if (fromId) {
+      const from = partnerById[fromId];
+      referral.rematch = { fromId, from: from.name, by: "partner", reason: "couldn't fill the referral" };
+      referral.sentBy = "TrueMatch";
+    }
+    if (textsOk(patient)) sendText(patient, referral, fromId ? "rematched" : "sent", sentAt);
+    if (status === "picked_up") {
+      const pickedAt = at(Math.max(sentAgo - 2, 0), 12);
+      setStatus(referral, "picked_up", `${partnerId}@demo`, undefined, pickedAt);
+      if (textsOk(patient)) sendText(patient, referral, "picked_up", pickedAt);
+      if (surveyed < answers.length && i !== 2) {
+        const [rating, ride, needsRideNext, pickupEase, cooking, helpful, comment] = answers[surveyed++];
+        referral.survey = { pickupEase, cooking, helpful, rating, ride, needsRideNext, comment, at: at(Math.max(sentAgo - 3, 0), 18) };
+      }
+    }
+    referrals.push(referral);
+  });
+
+  // Pantry side: seven visitors per pantry and weekly pounds. Visit days are October dates in the sample, where the
+  // 12th is today; here they're spread over this month so far, with the 12th landing on today.
+  const dayOfMonth = Number(on.slice(8, 10));
+  const visitDate = (n) => (n === 12 ? on : `${on.slice(0, 8)}${String(Math.min(dayOfMonth, 1 + Math.round(((n - 1) * Math.max(dayOfMonth - 2, 0)) / 10))).padStart(2, "0")}`);
+  const VISITORS = {
+    "edgecombe-pantry": [["Mary Johnson", "0110", 1, [1, 5, 7]], ["Tasha Williams", "0111", 3, [2, 12]], ["Gary Brown", "0112", 5, [3, 7]], ["Lorraine Davis", "0113", 2, [1, 5]], ["Kevin Moore", "0114", 4, [6, 9, 12]], ["Annie Taylor", "0115", 1, [7]], ["Roy Thomas", "0116", 3, [2, 5, 8]]],
+    "rfr-tarboro": [["Bettye Jackson", "0120", 4, [2, 6, 8]], ["Darnell White", "0121", 1, [3, 12]], ["Carol Harris", "0122", 3, [5, 8]], ["Jerome Martin", "0123", 5, [2, 6]], ["Edna Thompson", "0124", 2, [1, 7, 12]], ["Luis Garcia", "0125", 4, [8]], ["Faye Robinson", "0126", 1, [3, 6, 9]]],
+    "living-waters": [["Otis Clark", "0130", 2, [3, 7, 9]], ["Wanda Lewis", "0131", 4, [5, 12]], ["Tony Walker", "0132", 1, [6, 9]], ["Hattie Hall", "0133", 3, [3, 7]], ["Ray Allen", "0134", 5, [2, 8, 12]], ["Monique Young", "0135", 2, [9]], ["Frank King", "0136", 4, [1, 5, 7]]],
+    "rfr-basset": [["Pearl Wright", "0140", 5, [1, 5, 8]], ["Andre Scott", "0141", 2, [6, 12]], ["Iris Green", "0142", 4, [1, 7]], ["Carl Baker", "0143", 1, [5, 8]], ["Gail Adams", "0144", 3, [3, 9, 12]], ["Hector Nelson", "0145", 5, [1]], ["Joyce Hill", "0146", 2, [2, 6, 8]]],
+    hobgood: [["Larry Campbell", "0150", 3, [2, 6, 9]], ["Ruby Mitchell", "0151", 5, [7, 12]], ["Sam Roberts", "0152", 2, [2, 8]], ["Vera Carter", "0153", 4, [6, 9]], ["Will Phillips", "0154", 1, [1, 5, 12]], ["Opal Evans", "0155", 3, [2]], ["Dale Turner", "0156", 5, [3, 7, 9]]],
+  };
+  const pantry = [];
+  for (const [partnerId, list] of Object.entries(VISITORS)) {
+    list.forEach(([name, phone, household, visits], j) => pantry.push({
+      id: `visitor#${partnerId}-${j + 1}`, kind: "visitor", partnerId, name, phone: `252-555-${phone}`, household,
+      fields: [], visits: [...new Set(visits.map(visitDate))].sort(), createdAt: at(40),
+    }));
+  }
+  // Pounds: [this week, the week before]. null = not sent yet this week.
+  const POUNDS = {
+    "edgecombe-pantry": [null, { meat: 110, produce: 260, bread: 90, dairy: 45, frozen: 30, dry: 340, nonfood: 20 }],
+    "rfr-tarboro": [{ produce: 210 }, { produce: 420 }],
+    "living-waters": [{ meat: 80, produce: 150, bread: 65, dry: 120 }, { meat: 60, produce: 120, bread: 55, dry: 180 }],
+    "rfr-basset": [{ produce: 95, dairy: 40 }, { produce: 380, dairy: 35 }],
+    hobgood: [null, { meat: 40, produce: 90, bread: 70, dry: 150, nonfood: 15 }],
+  };
+  for (const [partnerId, [now, before]] of Object.entries(POUNDS)) {
+    if (now) pantry.push({ id: `pounds#${partnerId}#${thisWeek}`, kind: "pounds", partnerId, weekStart: thisWeek, pounds: now, sentAt: at(0, 9) });
+    pantry.push({ id: `pounds#${partnerId}#${lastWeek}`, kind: "pounds", partnerId, weekStart: lastWeek, pounds: before, sentAt: at(7, 9) });
+  }
+  return { patients, referrals, partners, pantry, sessions };
+}
+
+// Exported for tests.
+export const _test = { matchesFor, checkPartner, foodLists, reliability, nextDay, PARTNER_CATALOG, demoData, needsAttention, today, weekStart, addDays };

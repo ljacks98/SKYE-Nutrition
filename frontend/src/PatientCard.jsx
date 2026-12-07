@@ -1,11 +1,171 @@
+// Patient card: a phone-sized page the patient opens from a text message. Large text throughout.
+// Four tabs: My card (shown at pickup, so no name on it), What to pick, Recipes, Tell us.
 import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import { api } from "./api.js";
-import { Steps, DietTags, FoodLists, MessageThread, STATUS_LABEL, RATING_LABEL, RIDE_LABEL, RIDE_NEXT_LABEL, PICKUP_EASE_LABEL, COOKING_LABEL, HELPFUL_LABEL, firstName, shortDate } from "./shared.jsx";
+import { guideStep, PICKUP_EASE_LABEL, COOKING_LABEL, HELPFUL_LABEL, RATING_LABEL, RIDE_LABEL, RIDE_NEXT_LABEL } from "./ui.jsx";
+import { recipesFor } from "./recipes.js";
 
-// One survey question as large tap-friendly choices.
-function Choices({ legend, name, options, answers, setAnswers }) {
+const TABS = [["card", "My card"], ["pick", "What to pick"], ["recipes", "Recipes"], ["tell", "Tell us"]];
+const TELL_OPTIONS = [["closed", "The place was closed"], ["missing", "They didn't have what I need"], ["diet", "The food was not right for my diet"], ["travel", "I couldn't get there"], ["other", "Something else"]];
+
+// `as` is set on the demo phone frame ({ role: "patient", patientId }); real patient accounts leave it empty.
+export default function PatientCard({ as, onData }) {
+  const [data, setData] = useState(null);
+  const [tab, setTab] = useState("card");
+  const [error, setError] = useState("");
+  const call = (path, body) => api(path, body, as);
+  const take = (d) => { setData(d); onData?.(d); return d; };
+  useEffect(() => { call("/card").then(take).catch((e) => setError(e.message)); }, []);
+
+  if (error && !data) return <div className="app-screen"><p className="error">{error}</p></div>;
+  if (!data) return <div className="app-screen"><p className="muted">Loading…</p></div>;
   return (
+    <div className="app-screen patient-card">
+      <h1 className="card-heading">{tab === "card" ? "Pickup card" : data.name}</h1>
+      <div className="card-tabs" role="tablist" aria-label="Patient card">
+        {TABS.map(([key, label]) => (
+          <button key={key} role="tab" aria-selected={tab === key} onClick={() => setTab(key)}>{label}</button>
+        ))}
+      </div>
+      {error && <p className="error">{error}</p>}
+      <div role="tabpanel">
+        {tab === "card" && <MyCard data={data} />}
+        {tab === "pick" && <WhatToPick data={data} onShare={async (share) => { try { take(await call("/card/share", { share })); } catch (e) { setError(e.message); } }} />}
+        {tab === "recipes" && <Recipes limits={data.dietLimits} />}
+        {tab === "tell" && <TellUs data={data} call={call} onData={take} onSeeCard={() => setTab("card")} />}
+      </div>
+    </div>
+  );
+}
+
+function MyCard({ data }) {
+  const c = data.card;
+  const [qr, setQr] = useState("");
+  useEffect(() => {
+    if (!c) return;
+    QRCode.toDataURL(`truematch:${c.code}`, { margin: 1, width: 360, color: { dark: "#011A3C", light: "#ffffff" } }).then(setQr);
+    guideStep(2);
+  }, [c?.code]);
+  if (!c) return <p className="card-big-text">{data.finding ? "Your care team is finding a new place for you." : "Your care team will set this up with you."}</p>;
+  const delivery = c.mode === "delivery";
+  return (
+    <div className="my-card">
+      <div className="qr-box">
+        {qr && <img src={qr} alt={`QR code for ${c.code}`} />}
+        <p className="qr-code-text">{c.code}</p>
+      </div>
+      {c.status === "picked_up" && <p className="picked-note">✓ {delivery ? "Delivered" : "Picked up"}. Thank you.</p>}
+      <p className="card-label">Where</p>
+      <p className="card-value">{c.where}</p>
+      <p className="card-label">Day</p>
+      <p className="card-value">{c.day}, {c.hours}</p>
+      <p className="grey-box">Show this code at {delivery ? "delivery" : "pickup"}.</p>
+    </div>
+  );
+}
+
+function WhatToPick({ data, onShare }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="what-to-pick">
+      <p>Use this list if you pick out your own food.</p>
+      <div className="grey-box share-box">
+        <p>{data.shareList ? "Your food partner can see this list." : "Only you can see this list."}</p>
+        <button className="outline" disabled={busy} onClick={async () => { setBusy(true); await onShare(!data.shareList); setBusy(false); }}>
+          {data.shareList ? "Stop sharing with food partner" : "Share with food partner"}
+        </button>
+      </div>
+      <h2 className="pick-head choose"><span className="mark" aria-hidden="true">✓</span> Choose</h2>
+      <ul className="big-list">{data.lists.choose.map((x) => <li key={x}>{x}</li>)}</ul>
+      <h2 className="pick-head skip"><span className="mark" aria-hidden="true">✕</span> Skip</h2>
+      <ul className="big-list">{data.lists.skip.map((x) => <li key={x}>{x}</li>)}</ul>
+      <p className="small-note">These are general examples. Your care team sets your limits. Ask them if you are not sure.</p>
+    </div>
+  );
+}
+
+function Recipes({ limits }) {
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(null);
+  const all = recipesFor(limits);
+  const q = query.trim().toLowerCase();
+  const list = all.filter((r) => !q || r.name.toLowerCase().includes(q) || r.ingredients.some((i) => i.toLowerCase().includes(q)));
+  if (open) return (
+    <article className="recipe">
+      <button className="back-link" onClick={() => setOpen(null)}>‹ All recipes</button>
+      <h2>{open.name}</h2>
+      <p className="muted">Kidney-friendly · {open.time} · {open.method}</p>
+      <h3>You need</h3>
+      <ul className="ingredients">{open.ingredients.map((i) => <li key={i}>{i}</li>)}</ul>
+      <h3>Steps</h3>
+      <ol className="steps">{open.steps.map((s, i) => <li key={s}><span className="step-num" aria-hidden="true">{i + 1}</span>{s}</li>)}</ol>
+      <p className="grey-box"><strong>Tip:</strong> {open.tip}</p>
+    </article>
+  );
+  return (
+    <div className="recipes">
+      <p className="recipes-intro">Easy kidney-friendly recipes.</p>
+      <p className="muted">Picked to fit your list: {limits.length ? limits.join(", ") : "no limits set"}</p>
+      <label className="app-search"><span className="sr-only">Search a food</span>
+        <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search a food, like cabbage" />
+      </label>
+      <div className="recipe-scroll">
+        {list.length === 0 && <p className="muted">No recipes with “{query}”. Try another food.</p>}
+        {list.map((r) => (
+          <button key={r.name} className="recipe-btn" onClick={() => setOpen(r)}>
+            <span><strong>{r.name}</strong><span>{r.time} · {r.method}</span></span><span className="chev" aria-hidden="true">›</span>
+          </button>
+        ))}
+      </div>
+      <p className="small-note">General ideas. Ask your care team how much is right for you.</p>
+    </div>
+  );
+}
+
+function TellUs({ data, call, onData, onSeeCard }) {
+  const [told, setTold] = useState(data.feedback ? { answer: data.feedback.answer, rematch: data.feedback.key && data.feedback.key !== "other", newPartner: data.feedback.rematchedTo ?? null } : null);
+  const [changing, setChanging] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  if (!data.card && !data.finding && data.status === "offered") return <p className="card-big-text">Nothing to tell us yet. Your care team will set up your food first.</p>;
+  async function tell(answer) {
+    setBusy(true); setError("");
+    try { const res = await call("/card/tell", { answer }); onData(res); setTold(res.told); setChanging(false); } catch (e) { setError(e.message); } finally { setBusy(false); }
+  }
+  return (
+    <div className="tell-us">
+      {data.surveyDue && <Survey call={call} onData={onData} />}
+      {told && !changing ? (
+        <div className="told">
+          <span className="done-mark picked_up" aria-hidden="true">✓</span>
+          <p className="done-word">Thank you</p>
+          <p>You told us: “{told.answer}.”</p>
+          {told.rematch && told.newPartner && <><p>We found you a new place: <strong>{told.newPartner}</strong>.</p><button className="primary-big" onClick={onSeeCard}>See my new card</button></>}
+          {told.rematch && !told.newPartner && <p>Your care team is finding a new place for you.</p>}
+          {!told.rematch && <p>Your care team will reach out.</p>}
+          <button className="link-btn" onClick={() => setChanging(true)}>Change answer</button>
+        </div>
+      ) : (
+        <>
+          <h2>Did something go wrong?</h2>
+          <p>Tap one. Your care team will see it and help.</p>
+          <div className="tell-options">
+            {TELL_OPTIONS.map(([key, label]) => <button key={key} disabled={busy} onClick={() => tell(key)}>{label}</button>)}
+          </div>
+          {error && <p className="error">{error}</p>}
+        </>
+      )}
+    </div>
+  );
+}
+
+// The after-pickup survey: a few optional taps that tell the care team how the pickup and cooking went.
+function Survey({ call, onData }) {
+  const [answers, setAnswers] = useState({});
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const question = (legend, name, options) => (
     <fieldset className="choices">
       <legend>{legend}</legend>
       {options.map(([value, label]) => (
@@ -16,208 +176,22 @@ function Choices({ legend, name, options, answers, setAnswers }) {
       ))}
     </fieldset>
   );
-}
-
-// What a patient sees: their next pickup with the code to show at handoff, and a way to say how it went.
-export default function PatientCard() {
-  const [me, setMe] = useState(null);
-  const [referrals, setReferrals] = useState(null);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    api("/me").then(setMe).catch((e) => setError(e.message));
-    api("/referrals").then(setReferrals).catch((e) => setError(e.message));
-  }, []);
-
-  const replace = (updated) => setReferrals((list) => list.map((r) => (r.id === updated.id ? updated : r)));
-
-  if (error) return <main className="single"><p className="error">{error}</p></main>;
-  if (!me || !referrals) return <main className="single"><p className="muted">Loading your card…</p></main>;
-  if (!me.patient) {
-    return (
-      <main className="single">
-        <h2>Your patient card</h2>
-        <p className="lede">We couldn't find your patient record yet. Ask your care manager to add {me.email} to your record, then sign in again.</p>
-      </main>
-    );
-  }
-
-  const live = referrals.filter((r) => r.status !== "cancelled");
-  const current = live.find((r) => r.status !== "confirmed") ?? null;
-  const past = live.filter((r) => r !== current);
-
-  return (
-    <main className="single patient">
-      <h2>{firstName(me.patient.name)}'s food pickups</h2>
-      <p className="lede">From your care team at {me.patient.clinic}.</p>
-      {current ? <CurrentPickup referral={current} onChange={replace} /> : <p className="muted">No pickups scheduled right now. Your care manager will set one up with you.</p>}
-      {current && <PickupMessages referral={current} textsTo={me.patient.textsTo} onChange={replace} />}
-      {me.patient.food && <FoodForYou food={me.patient.food} />}
-      {past.length > 0 && (
-        <>
-          <h3>Past pickups</h3>
-          <ul className="past">
-            {past.map((r) => (
-              <li key={r.id}>
-                <strong>{shortDate(r.createdAt)}</strong> {r.need} from {r.partner}
-                <span className="muted"> {STATUS_LABEL[r.status]}</span>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </main>
-  );
-}
-
-// Texts from TrueMatch about the current pickup. In the demo the texts show here; in a pilot they go to the patient's
-// phone, and the Reply buttons stand in for texting back. It isn't a chat: care teams already have their own way to talk.
-function PickupMessages({ referral: r, textsTo, onChange }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const messages = r.messages ?? [];
-  // The last text that asked for a 1 or 2, if the patient hasn't answered it and it still applies.
-  const lastAsk = [...messages].reverse().find((m) => m.from === "truematch" && ["packed", "reminder", "picked_up"].includes(m.kind));
-  const answered = lastAsk && messages.some((m) => m.from === "patient" && m.via === "text" && m.at >= lastAsk.at);
-  const stillApplies = lastAsk && (lastAsk.kind === "picked_up" ? r.status === "picked_up" : ["referred", "accepted", "packed"].includes(r.status));
-  const canReply = textsTo && lastAsk && !answered && stillApplies;
-  async function textBack(body) {
+  async function send() {
     setBusy(true); setError("");
-    try { onChange(await api(`/referrals/${r.id}/messages`, { via: "text", body })); } catch (e) { setError(e.message); } finally { setBusy(false); }
+    try { onData(await call("/card/survey", { survey: answers })); } catch (e) { setError(e.message); } finally { setBusy(false); }
   }
   return (
-    <section className="patient-messages">
-      <h3>Texts about this pickup</h3>
-      {textsTo ? <p className="muted small">Texts go to your phone ending in {textsTo}.</p> : <p className="muted small">Pickup texts are off. Ask your care manager if you'd like them.</p>}
-      <MessageThread messages={messages} viewer="patient" />
-      {canReply && (
-        <div className="text-reply">
-          <p className="small">Demo: answer the text the way you would on your phone.</p>
-          <button disabled={busy} onClick={() => textBack("1")}>Reply 1</button>
-          <button className="quiet" disabled={busy} onClick={() => textBack("2")}>Reply 2</button>
-        </div>
-      )}
+    <section className="survey">
+      <h2>How did it go?</h2>
+      <p>A few quick taps help your care team plan your next pickup. Answer what you can.</p>
+      {question("How manageable was getting your food?", "pickupEase", Object.entries(PICKUP_EASE_LABEL))}
+      {question("How easy was the food to cook or prepare?", "cooking", Object.entries(COOKING_LABEL))}
+      {question("Did this food help you eat for your health?", "helpful", Object.entries(HELPFUL_LABEL))}
+      {question("How was it overall?", "rating", [4, 3, 2, 1].map((n) => [n, RATING_LABEL[n]]))}
+      {question("How did you get your food?", "ride", Object.entries(RIDE_LABEL))}
+      {question("Will you need a ride next time?", "needsRideNext", Object.entries(RIDE_NEXT_LABEL))}
       {error && <p className="error">{error}</p>}
-      <p className="muted small">Questions about your pickup? Call your care team at your clinic. In an emergency, call 911.</p>
+      <button className="primary-big" disabled={busy} onClick={send}>{busy ? "Sending…" : "Send"}</button>
     </section>
-  );
-}
-
-// The patient's own food guidance, from the diagnoses and health plan their care team recorded.
-function FoodForYou({ food }) {
-  return (
-    <section className="food-for-you">
-      <h3>Food for your health</h3>
-      <DietTags diet={food} />
-      <FoodLists food={food} chooseTitle="Choose more often" limitTitle="Go easy on" />
-      <h4>Ways to get this food</h4>
-      <ul className="food-options">
-        {food.options.map((o) => <li key={o.title}><strong>{o.title}.</strong> {o.forPatient}</li>)}
-      </ul>
-      <p className="muted small">General guidance from your care team. If your dietitian told you something different, follow your dietitian.</p>
-    </section>
-  );
-}
-
-function CurrentPickup({ referral: r, onChange }) {
-  const [qr, setQr] = useState("");
-  const [problem, setProblem] = useState(false);
-  const [surveyOpen, setSurveyOpen] = useState(false);
-  const [answers, setAnswers] = useState({});
-  const [note, setNote] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    QRCode.toDataURL(`truematch:${r.pickupCode}`, { margin: 1, width: 240, color: { dark: "#011A3C", light: "#ffffff" } }).then(setQr);
-  }, [r.pickupCode]);
-
-  async function send(status, survey) {
-    setBusy(true);
-    setError("");
-    try {
-      onChange(await api(`/referrals/${r.id}/status`, { status, note, survey }));
-      setProblem(false);
-      setNote("");
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const waiting = ["referred", "accepted", "packed"].includes(r.status);
-  const delivered = r.handoff === "home" || r.ride?.kind === "delivery"; // food came to their door, so skip the getting-there questions
-  return (
-    <div className="pickup-card">
-      <div className="pickup-code">
-        {qr && <img src={qr} alt={`QR code for pickup code ${r.pickupCode}`} width="240" height="240" />}
-        <p className="code-text" aria-label={`Pickup code ${r.pickupCode.split("").join(" ")}`}>{r.pickupCode.slice(0, 3)} {r.pickupCode.slice(3)}</p>
-        <p className="small">Show this at pickup. The food partner scans it to confirm you got your food.</p>
-      </div>
-      <div className="pickup-details">
-        <dl className="facts stacked">
-          <div><dt>What</dt><dd>{r.need} ({r.householdSize === 1 ? "1 person" : `${r.householdSize} people`})</dd></div>
-          <div><dt>Where</dt><dd>{r.pickupLocation}</dd></div>
-          <div><dt>When</dt><dd>{r.pickupWindow}</dd></div>
-          <div><dt>From</dt><dd>{r.partner}</dd></div>
-          {r.ride && r.ride.status !== "cancelled" && r.ride.status !== "declined" && (
-            <div><dt>Getting home</dt><dd>{r.ride.kind === "ride" ? "A ride to the pickup" : "Delivered to your home"} by {r.ride.partner}{r.ride.when ? `, ${r.ride.when}` : ", time to be set"}</dd></div>
-          )}
-        </dl>
-        {r.diet && (
-          <div className="packed-for-you">
-            <p>Packed for your health</p>
-            <DietTags diet={r.diet} />
-          </div>
-        )}
-        <Steps referral={r} />
-
-        {r.status === "picked_up" && !problem && !surveyOpen && (
-          <div className="patient-actions">
-            <p>Did you get everything?</p>
-            <button onClick={() => setSurveyOpen(true)}>Yes, I got my food</button>
-            <button className="quiet" onClick={() => setProblem(true)}>Something was wrong</button>
-          </div>
-        )}
-        {r.status === "picked_up" && surveyOpen && (
-          <form className="survey" onSubmit={(e) => { e.preventDefault(); send("confirmed", answers); }}>
-            <p className="survey-intro">Glad you got it. A few quick taps help your care team plan your next {delivered ? "delivery" : "pickup"}. Answer what you can.</p>
-            <Choices legend={delivered ? "How manageable was getting this delivery?" : "How manageable was getting your food?"} name="pickupEase" options={Object.entries(PICKUP_EASE_LABEL)} answers={answers} setAnswers={setAnswers} />
-            <Choices legend="How easy was the food to cook or prepare?" name="cooking" options={Object.entries(COOKING_LABEL)} answers={answers} setAnswers={setAnswers} />
-            <Choices legend="Did this food help you eat for your health?" name="helpful" options={Object.entries(HELPFUL_LABEL)} answers={answers} setAnswers={setAnswers} />
-            <Choices legend={delivered ? "How was this delivery overall?" : "How was this pickup overall?"} name="rating" options={[4, 3, 2, 1].map((n) => [n, RATING_LABEL[n]])} answers={answers} setAnswers={setAnswers} />
-            {!delivered && <Choices legend="How did you get to the pickup?" name="ride" options={Object.entries(RIDE_LABEL)} answers={answers} setAnswers={setAnswers} />}
-            {!delivered && <Choices legend="Will you need a ride next time?" name="needsRideNext" options={Object.entries(RIDE_NEXT_LABEL)} answers={answers} setAnswers={setAnswers} />}
-            <label className="survey-comment">
-              Anything else your care team should know? (optional)
-              <textarea rows={2} value={answers.comment ?? ""} onChange={(e) => setAnswers((a) => ({ ...a, comment: e.target.value }))} />
-            </label>
-            <div className="patient-actions">
-              <button disabled={busy}>{busy ? "Sending…" : "Send and confirm pickup"}</button>
-              <button type="button" className="quiet" disabled={busy} onClick={() => send("confirmed")}>Skip the questions</button>
-            </div>
-          </form>
-        )}
-        {r.status === "confirmed" && <p className="exit-note">Thank you. Your care team has your answers.</p>}
-        {waiting && !problem && (
-          <div className="patient-actions">
-            <button className="quiet" onClick={() => setProblem(true)}>I can't make this pickup</button>
-          </div>
-        )}
-        {problem && (
-          <form className="form problem" onSubmit={(e) => { e.preventDefault(); send("issue"); }}>
-            <label className="full">
-              What happened?
-              <textarea rows={3} value={note} onChange={(e) => setNote(e.target.value)} required placeholder="For example: the box was missing items, or I can't come Wednesday." />
-            </label>
-            <button disabled={busy}>Tell my care manager</button>
-            <button type="button" className="quiet" onClick={() => setProblem(false)}>Never mind</button>
-          </form>
-        )}
-        {r.status === "issue" && <p className="exit-note">Your care manager has your message and will follow up with you.</p>}
-        {error && <p className="error">{error}</p>}
-      </div>
-    </div>
   );
 }

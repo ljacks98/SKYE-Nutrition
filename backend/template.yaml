@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: TrueMatch backend - sign-in with three account types, a protected HTTP API, one Lambda function, three DynamoDB tables.
+Description: TrueMatch backend - sign-in, a protected HTTP API, one Lambda function, and DynamoDB tables for the referral side and the pantry side.
 
 Parameters:
   SiteUrl:
@@ -34,22 +34,19 @@ Resources:
 
   CareManagerGroup:
     Type: AWS::Cognito::UserPoolGroup
-    Properties: { UserPoolId: !Ref UserPool, GroupName: care-manager, Description: "Care managers: patients, treatment sessions, food referrals, results for health plans" }
+    Properties: { UserPoolId: !Ref UserPool, GroupName: care-manager, Description: "Care managers and dietitians: Plan or clinic and Organization results" }
   FoodPartnerGroup:
     Type: AWS::Cognito::UserPoolGroup
-    Properties: { UserPoolId: !Ref UserPool, GroupName: food-partner, Description: "Food partners: accept and pack referrals, confirm pickup by scanning the patient's code" }
+    Properties: { UserPoolId: !Ref UserPool, GroupName: food-partner, Description: "Food partners: check-in, referral codes, weekly status and checklist, monthly report. Linked to one partner by the admin." }
   PatientGroup:
     Type: AWS::Cognito::UserPoolGroup
     Properties: { UserPoolId: !Ref UserPool, GroupName: patient, Description: "Patients: their own patient card. The account email must match the patient record's email." }
   AdminGroup:
     Type: AWS::Cognito::UserPoolGroup
-    Properties: { UserPoolId: !Ref UserPool, GroupName: admin, Description: "Admins: approve or deny access requests" }
-  TransportPartnerGroup:
-    Type: AWS::Cognito::UserPoolGroup
-    Properties: { UserPoolId: !Ref UserPool, GroupName: transport-partner, Description: "Transportation partners: schedule rides and home deliveries. They see first name, address, phone, place and time only." }
+    Properties: { UserPoolId: !Ref UserPool, GroupName: admin, Description: "Admins: everything a care manager sees, plus Resource health and access requests" }
   DemoGroup:
     Type: AWS::Cognito::UserPoolGroup
-    Properties: { UserPoolId: !Ref UserPool, GroupName: demo, Description: "Presenting accounts that can switch between all three views and load made-up demo data" }
+    Properties: { UserPoolId: !Ref UserPool, GroupName: demo, Description: "Presenting accounts that can open every view and reset the made-up demo data" }
 
   # --- Data: every table is encrypted with AWS KMS and keeps point-in-time backups.
   PatientsTable:
@@ -83,6 +80,24 @@ Resources:
       SSESpecification: { SSEEnabled: true }
       PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
 
+  PartnersTable: # referral side: food partners with this week's status and checklist and reliability counts, plus settings
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      SSESpecification: { SSEEnabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+
+  PantryTable: # pantry side only: visitors, check-ins and pounds. Never joined with referrals, clinics, plans or health data.
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      SSESpecification: { SSEEnabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+
   AccessRequestsTable: # one item per account: the access it asked for and the admin's decision
     Type: AWS::DynamoDB::Table
     Properties:
@@ -98,7 +113,7 @@ Resources:
     Properties:
       CorsConfiguration:
         AllowOrigins: [!Ref SiteUrl]
-        AllowHeaders: [Authorization, Content-Type, X-View-As, X-Patient-Id]
+        AllowHeaders: [Authorization, Content-Type, X-View-As, X-Patient-Id, X-Partner-Id]
         AllowMethods: [GET, POST]
       Auth:
         DefaultAuthorizer: StaffLogin
@@ -116,42 +131,57 @@ Resources:
       Runtime: nodejs22.x
       CodeUri: src/
       Handler: app.handler
-      Timeout: 10
+      Timeout: 20
       Environment:
         Variables:
           PATIENTS_TABLE: !Ref PatientsTable
           SESSIONS_TABLE: !Ref SessionsTable
           REFERRALS_TABLE: !Ref ReferralsTable
           REQUESTS_TABLE: !Ref AccessRequestsTable
+          PARTNERS_TABLE: !Ref PartnersTable
+          PANTRY_TABLE: !Ref PantryTable
           USER_POOL_ID: !Ref UserPool
-      Policies: # least privilege: the function can read and add records, but never delete them
+      Policies: # least privilege: read and write records; delete only the made-up demo data that Reset demo reloads
         - Version: "2012-10-17"
           Statement:
             - Effect: Allow
               Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:Query, dynamodb:Scan]
-              Resource: [!GetAtt PatientsTable.Arn, !GetAtt SessionsTable.Arn, !GetAtt ReferralsTable.Arn, !GetAtt AccessRequestsTable.Arn]
+              Resource: [!GetAtt PatientsTable.Arn, !GetAtt SessionsTable.Arn, !GetAtt ReferralsTable.Arn, !GetAtt PartnersTable.Arn, !GetAtt PantryTable.Arn, !GetAtt AccessRequestsTable.Arn]
+            - Effect: Allow # Reset demo only. Remove before real patient data.
+              Action: [dynamodb:DeleteItem]
+              Resource: [!GetAtt PatientsTable.Arn, !GetAtt SessionsTable.Arn, !GetAtt ReferralsTable.Arn, !GetAtt PartnersTable.Arn, !GetAtt PantryTable.Arn]
             - Effect: Allow # admins approve access by adding people to groups
               Action: [cognito-idp:AdminAddUserToGroup, cognito-idp:AdminRemoveUserFromGroup]
               Resource: !GetAtt UserPool.Arn
       Events:
+        Me: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /me } }
         ListPatients: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /patients } }
         AddPatient: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /patients } }
+        GetPatient: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: "/patients/{id}" } }
+        UpdateProfile: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/patients/{id}/profile" } }
+        EditFoodList: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/patients/{id}/list" } }
+        RecordHealth: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/patients/{id}/health" } }
+        SendReferral: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/patients/{id}/send" } }
         ListSessions: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: "/patients/{id}/sessions" } }
         AddSession: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/patients/{id}/sessions" } }
-        RecordOutcomes: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/patients/{id}/outcomes" } }
-        RecordHealth: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/patients/{id}/health" } }
-        RecordContact: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/patients/{id}/contact" } }
-        PickupMessage: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/referrals/{id}/messages" } }
         PickupReminder: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/referrals/{id}/remind" } }
-        ChangeTransport: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/referrals/{id}/transport" } }
-        ListRides: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /rides } }
-        UpdateRide: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/rides/{id}" } }
-        Me: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /me } }
-        ListReferrals: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /referrals } }
-        AddReferral: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /referrals } }
-        UpdateReferral: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/referrals/{id}/status" } }
-        ConfirmPickup: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /pickup } }
+        TextReply: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/referrals/{id}/messages" } }
         Results: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /results } }
+        ResourceHealth: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /resource-health } }
+        VerifyPartner: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/resource-health/{id}/verify" } }
+        Settings: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /settings } }
+        PartnerHome: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /partner } }
+        PartnerReferral: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/partner/referrals/{id}" } }
+        PartnerWeek: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /partner/week } }
+        PartnerWeekSend: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /partner/week/send } }
+        ListVisitors: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /partner/visitors } }
+        AddVisitor: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /partner/visitors } }
+        UpdateVisitor: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/partner/visitors/{id}" } }
+        PartnerReport: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /partner/report } }
+        PatientCard: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /card } }
+        ShareList: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /card/share } }
+        TellUs: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /card/tell } }
+        PatientSurvey: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /card/survey } }
         DemoSeed: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /demo/seed } }
         RequestAccess: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /access-requests } }
         ListAccessRequests: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /access-requests } }
