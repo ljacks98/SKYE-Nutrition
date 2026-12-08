@@ -279,6 +279,8 @@ const savePatient = (p) => putItem(PATIENTS_TABLE, p);
 const saveReferral = (r) => putItem(REFERRALS_TABLE, r);
 const getRequest = (id) => getItem(REQUESTS_TABLE, id);
 const saveRequest = (r) => putItem(REQUESTS_TABLE, r);
+// Referrals saved before this version have no sentAt and a different shape. Skip them; Reset demo clears them out.
+const loadReferrals = async () => (await scanAll(REFERRALS_TABLE)).filter((r) => r.sentAt);
 const loadPartners = async () => {
   const items = await scanAll(PARTNERS_TABLE);
   const order = PARTNER_CATALOG.map((p) => p.id);
@@ -413,8 +415,9 @@ function matchesFor(patient, partners, on = today()) {
 // ---- Referrals ----
 // A patient's status comes from their latest referral.
 const STATUS_WORD = { offered: "Offered", sent: "Sent", rematched: "Rematched", picked_up: "Picked up", couldnt_fill: "Couldn't fill" };
+const sentOf = (r) => r.sentAt ?? r.createdAt ?? "";
 const currentReferral = (patientId, referrals) =>
-  referrals.filter((r) => r.patientId === patientId && r.status !== "replaced").sort((a, b) => b.sentAt.localeCompare(a.sentAt))[0];
+  referrals.filter((r) => r.patientId === patientId && r.status !== "replaced").sort((a, b) => sentOf(b).localeCompare(sentOf(a)))[0];
 function statusOf(referral) {
   if (!referral) return "offered";
   if (referral.status === "sent") return referral.rematch ? "rematched" : "sent";
@@ -484,7 +487,7 @@ async function rematch(patient, failed, { by, reason, reporter }) {
   const { matches } = matchesFor(patient, partners);
   if (!matches.length) return null;
   const partner = partners.find((p) => p.id === matches[0].partnerId);
-  const taken = new Set((await scanAll(REFERRALS_TABLE)).map((r) => r.code));
+  const taken = new Set((await loadReferrals()).map((r) => r.code));
   const referral = makeReferral(patient, partner, {
     code: newCode(taken), by: "TrueMatch", at,
     rematch: { fromId: failed.partnerId, from: failed.partnerName, by, reason, reporter },
@@ -517,7 +520,7 @@ function referralForPartner(r, patient) {
 }
 const patientSummary = (p, referrals) => {
   const r = currentReferral(p.id, referrals);
-  return { id: p.id, name: p.name, firstName: p.firstName, lastName: p.lastName, status: statusOf(r), feedback: Boolean(p.feedback) };
+  return { id: p.id, name: p.name, firstName: p.firstName ?? firstNameOf(p.name), lastName: p.lastName ?? "", status: statusOf(r), feedback: Boolean(p.feedback) };
 };
 
 // Needs attention: one entry per alert type with the patients it applies to, in list order.
@@ -543,15 +546,15 @@ function needsAttention(patients, referrals, settings, on = today()) {
 }
 
 async function patientDetail(patient) {
-  const [referrals, partners, settings] = await Promise.all([scanAll(REFERRALS_TABLE), loadPartners(), loadSettings()]);
+  const [referrals, partners, settings] = await Promise.all([loadReferrals(), loadPartners(), loadSettings()]);
   const on = today();
   const r = currentReferral(patient.id, referrals);
   const status = statusOf(r);
   const showMatches = status === "offered" || status === "couldnt_fill";
   const matching = matchesFor(patient, partners, on);
   return {
-    id: patient.id, name: patient.name, firstName: patient.firstName, lastName: patient.lastName, zip: patient.zip, town: patient.town,
-    treatmentDays: patient.treatmentDays, dietLimits: patient.dietLimits, prefers: patient.prefers, mealBenefit: Boolean(patient.mealBenefit),
+    id: patient.id, name: patient.name, firstName: patient.firstName ?? firstNameOf(patient.name), lastName: patient.lastName, zip: patient.zip ?? "", town: patient.town ?? "",
+    treatmentDays: patient.treatmentDays ?? [], dietLimits: patient.dietLimits ?? [], prefers: patient.prefers ?? "pickup", mealBenefit: Boolean(patient.mealBenefit),
     shareList: Boolean(patient.shareList), phone: patient.phone, textsOk: patient.textsOk ?? "No", patientEmail: patient.patientEmail, dryWeightKg: patient.dryWeightKg,
     status, feedback: patient.feedback ?? null,
     referral: referralForStaff(r, settings, on),
@@ -566,7 +569,7 @@ async function patientDetail(patient) {
 
 // ---- Organization results ----
 async function results() {
-  const [patients, referrals] = await Promise.all([scanAll(PATIENTS_TABLE), scanAll(REFERRALS_TABLE)]);
+  const [patients, referrals] = await Promise.all([scanAll(PATIENTS_TABLE), loadReferrals()]);
   const sent = referrals.filter((r) => r.status !== "replaced");
   const picked = sent.filter((r) => r.status === "picked_up");
   const days = [...Array(BASE.confirmed).fill(BASE.daysToPickup), ...picked.map((r) => Math.max(0, daysBetween(localDate(r.sentAt), localDate(r.outcomeAt))))].sort((a, b) => a - b);
@@ -653,7 +656,7 @@ async function monthlyReport(partner, on = today()) {
 }
 async function partnerHome(partner) {
   const on = today();
-  const [referrals, patients] = await Promise.all([scanAll(REFERRALS_TABLE), scanAll(PATIENTS_TABLE)]);
+  const [referrals, patients] = await Promise.all([loadReferrals(), scanAll(PATIENTS_TABLE)]);
   const mine = referrals.filter((r) => r.partnerId === partner.id && r.status !== "replaced").sort((a, b) => b.sentAt.localeCompare(a.sentAt));
   const patientOf = (r) => patients.find((p) => p.id === r.patientId);
   const week = weekOf(partner, on);
@@ -677,11 +680,11 @@ async function partnerHome(partner) {
 
 // ---- Patient card ----
 async function patientCard(patient) {
-  const referrals = await scanAll(REFERRALS_TABLE);
+  const referrals = await loadReferrals();
   const r = currentReferral(patient.id, referrals);
   const status = statusOf(r);
   return {
-    id: patient.id, name: patient.name, firstName: patient.firstName, dietLimits: patient.dietLimits ?? [], shareList: Boolean(patient.shareList),
+    id: patient.id, name: patient.name, firstName: patient.firstName ?? firstNameOf(patient.name), dietLimits: patient.dietLimits ?? [], shareList: Boolean(patient.shareList),
     lists: foodLists(patient), status,
     card: r && r.status === "sent" || r?.status === "picked_up"
       ? { code: r.code, where: whereText(r), partnerName: r.partnerName, mode: r.mode, day: r.day, hours: r.hours, status: r.status }
@@ -733,7 +736,7 @@ export const handler = async (event) => {
     // -- Plan or clinic: care managers --
     case "GET /patients": {
       if (!staff()) return forbidden();
-      const [patients, referrals, settings] = await Promise.all([scanAll(PATIENTS_TABLE), scanAll(REFERRALS_TABLE), loadSettings()]);
+      const [patients, referrals, settings] = await Promise.all([scanAll(PATIENTS_TABLE), loadReferrals(), loadSettings()]);
       const order = (p) => p.order ?? 999;
       patients.sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name));
       const on = today();
@@ -834,7 +837,7 @@ export const handler = async (event) => {
       if (!staff()) return forbidden();
       const patient = await getPatient(id);
       if (!patient) return notFound("patient");
-      const [partners, referrals] = await Promise.all([loadPartners(), scanAll(REFERRALS_TABLE)]);
+      const [partners, referrals] = await Promise.all([loadPartners(), loadReferrals()]);
       const partner = partners.find((p) => p.id === text(body.partnerId, 60));
       if (!partner) return reply(400, { error: "Choose a food partner from the list." });
       const check = checkPartner(partner, patient);
@@ -939,7 +942,9 @@ export const handler = async (event) => {
     case "GET /partner": {
       if (!is("food-partner")) return forbidden();
       const partner = await partnerFor(who);
-      if (!partner) return reply(404, { error: "This account isn't linked to a food partner yet. Ask your TrueMatch admin." });
+      if (!partner) return reply(404, { error: who.demo
+        ? "No sample food partners are loaded yet. Click Reset demo at the top to load them."
+        : "This account isn't linked to a food partner yet. Ask your TrueMatch admin." });
       return reply(200, await partnerHome(partner));
     }
 
@@ -1057,7 +1062,9 @@ export const handler = async (event) => {
     case "GET /card": {
       if (!is("patient")) return forbidden();
       const patient = await patientFor(who);
-      if (!patient) return reply(404, { error: "Your care team hasn't linked this account to your patient card yet." });
+      if (!patient) return reply(404, { error: who.demo
+        ? "Choose a patient under Viewing as, or click Reset demo at the top to load the sample patients."
+        : "Your care team hasn't linked this account to your patient card yet." });
       return reply(200, await patientCard(patient));
     }
 
@@ -1077,7 +1084,7 @@ export const handler = async (event) => {
       if (!patient) return notFound("patient card");
       const key = text(body.answer, 20);
       if (!TELL_US[key]) return reply(400, { error: "Tap one of the answers." });
-      const referrals = await scanAll(REFERRALS_TABLE);
+      const referrals = await loadReferrals();
       const r = currentReferral(patient.id, referrals);
       if (!r) return reply(400, { error: "Nothing to tell us yet. Your care team will set up your food first." });
       const at = new Date().toISOString();
@@ -1101,7 +1108,7 @@ export const handler = async (event) => {
       if (!is("patient")) return forbidden();
       const patient = await patientFor(who);
       if (!patient) return notFound("patient card");
-      const r = currentReferral(patient.id, await scanAll(REFERRALS_TABLE));
+      const r = currentReferral(patient.id, await loadReferrals());
       if (r?.status !== "picked_up") return reply(400, { error: "The questions open after your food is picked up." });
       const survey = cleanSurvey(body.survey);
       if (!survey) return reply(400, { error: "Tap at least one answer, or skip the questions." });

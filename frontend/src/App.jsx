@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, demoView, refreshSignIn } from "./api.js";
-import { ROLE_LABEL, PhoneFrame } from "./ui.jsx";
+import { ROLE_LABEL, PhoneFrame, ScreenGuard } from "./ui.jsx";
 import Clinic, { TextThread } from "./Clinic.jsx";
 import PartnerApp from "./PartnerApp.jsx";
 import PatientCard from "./PatientCard.jsx";
@@ -28,8 +28,8 @@ export default function App({ user, signOut }) {
   const signedIn = user?.signInDetails?.loginId ?? me.email;
 
   // Food partners and patients get their own phone-sized screen, with no staff header.
-  if (!me.demo && me.role === "food-partner" && page === "home") return <Solo signOut={signOut} onAccount={() => setPage("account")}><PartnerApp /></Solo>;
-  if (!me.demo && me.role === "patient" && page === "home") return <Solo signOut={signOut} onAccount={() => setPage("account")}><PatientCard /></Solo>;
+  if (!me.demo && me.role === "food-partner" && page === "home") return <Solo signOut={signOut} onAccount={() => setPage("account")}><ScreenGuard><PartnerApp /></ScreenGuard></Solo>;
+  if (!me.demo && me.role === "patient" && page === "home") return <Solo signOut={signOut} onAccount={() => setPage("account")}><ScreenGuard><PatientCard /></ScreenGuard></Solo>;
 
   return <Staff me={me} page={page} setPage={setPage} signOut={signOut} signedIn={signedIn} reloadMe={loadMe} />;
 }
@@ -66,6 +66,14 @@ function Staff({ me, page, setPage, signOut, signedIn, reloadMe }) {
   const [error, setError] = useState("");
   demoView.role = "care-manager"; demoView.patientId = ""; demoView.partnerId = "";
 
+  // After Reset demo the lists change, so keep the Viewing as choices pointing at a patient and partner that exist.
+  useEffect(() => {
+    if (!me.views) return;
+    if (!me.views.patients.some((p) => p.id === cardPatient)) setCardPatient(me.views.patients[0]?.id ?? "");
+    if (!me.views.partners.some((p) => p.id === partnerId)) setPartnerId(me.views.partners.find((p) => p.id === "living-waters")?.id ?? me.views.partners[0]?.id ?? "");
+    setAlerts(me.healthAlerts ?? 0);
+  }, [me]);
+
   useEffect(() => {
     const onStep = (e) => setGuide((g) => {
       const n = e.detail - 1;
@@ -101,7 +109,7 @@ function Staff({ me, page, setPage, signOut, signedIn, reloadMe }) {
     try {
       await api("/demo/seed", {});
       await reloadMe();
-      setPatientId(""); setGuide([]); saveGuide([]); setAlerts(2); setReloads((n) => n + 1);
+      setPatientId(""); setGuide([]); saveGuide([]); setReloads((n) => n + 1);
     } catch (e) { setError(e.message); } finally { setResetting(false); }
   }
   const name = me.name ? me.name.split(" ")[0].replace(/^./, (c) => c.toUpperCase()) : signedIn;
@@ -155,7 +163,7 @@ function Staff({ me, page, setPage, signOut, signedIn, reloadMe }) {
       {page === "requests" && me.admin && <AdminRequests />}
       {page === "home" && !me.role && !me.demo && <Waiting me={me} onCheckAgain={() => reloadMe(true)} />}
       {page === "home" && (me.role || me.demo) && (
-        <>
+        <ScreenGuard key={`${tab}-${key}`}>
           {tab === "clinic" && <Clinic key={`c${key}`} selectedId={patientId} onSelect={setPatientId} guide={guide} />}
           {tab === "partner" && (
             <FramePage title="Food partner" key={`p${key}-${partnerId}`}
@@ -172,7 +180,7 @@ function Staff({ me, page, setPage, signOut, signedIn, reloadMe }) {
           {tab === "patient" && <PatientCardPage key={`t${key}-${cardPatient}`} patients={me.views.patients} patientId={cardPatient} onPick={setCardPatient} />}
           {tab === "results" && <OrgResults key={`r${key}`} />}
           {tab === "health" && adminView && <ResourceHealth key={`h${key}`} onAlerts={setAlerts} />}
-        </>
+        </ScreenGuard>
       )}
     </div>
   );
