@@ -15,7 +15,9 @@ export default function Clinic({ selectedId, onSelect, guide }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
-  const refresh = () => api("/patients").then(setData).catch((e) => setError(e.message));
+  const refresh = () => api("/patients")
+    .then((d) => (Array.isArray(d?.patients) ? setData(d) : setError("The backend is an older version than the website. Run the CloudShell deploy, then click Reset demo.")))
+    .catch((e) => setError(e.message));
   useEffect(() => { refresh(); }, []);
 
   const q = query.trim().toLowerCase();

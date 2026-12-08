@@ -1,5 +1,5 @@
 // Small pieces shared by every view: status icons, switches, collapsible sections, forms and date helpers.
-import { useState } from "react";
+import { Component, useState } from "react";
 
 export const ROLE_LABEL = {
   "care-manager": "Care manager",
@@ -113,5 +113,21 @@ export const RATING_LABEL = { 4: "Great", 3: "Good", 2: "Okay", 1: "Not good" };
 export const RIDE_LABEL = { own: "I had my own way there", someone: "Family or a friend gave me a ride", program: "The clinic or my health plan gave me a ride", none: "I didn't have a ride" };
 export const RIDE_NEXT_LABEL = { yes: "Yes", no: "No", unsure: "Not sure" };
 
-// Tells the demo guide a step happened (see Shell.jsx).
+// Catches a screen that fails to draw, so one broken screen shows a message instead of a blank page.
+export class ScreenGuard extends Component {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch(error) { console.error("TrueMatch screen error:", error); }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <main className="page">
+        <p className="error">This screen couldn't load. If the site was just updated, click Reset demo at the top, then reload the page. If it keeps happening, the backend may need its CloudShell deploy.</p>
+        <button className="quiet" onClick={() => location.reload()}>Reload the page</button>
+      </main>
+    );
+  }
+}
+
+// Tells the demo guide a step happened (see App.jsx).
 export const guideStep = (n) => window.dispatchEvent(new CustomEvent("tm:guide", { detail: n }));
