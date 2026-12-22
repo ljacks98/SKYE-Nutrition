@@ -233,4 +233,12 @@ const ORDER={'Offered':0,'Sent':1,'Picked up':2,"Couldn't fill":2};
 const money=n=>(n<0?'−$':'$')+Math.abs(Math.round(n)).toLocaleString('en-US');
 const uniq=a=>a.filter((x,i)=>a.indexOf(x)===i);
 
+// The written spec asks for 80 picked up, 23 sent and 22 needing a match. The prototype's generator gives 79, 27 and 19,
+// so four generated patients change status here. This runs last so every other number stays the same.
+(() => {
+  const sent = DATA.patients.slice(20).filter((p) => p.status === "Sent").slice(-4);
+  sent.slice(0, 3).forEach((p) => Object.assign(p, { status: "Offered", sentAgo: null, sourceId: null }));
+  Object.assign(sent[3], { status: "Picked up" }); // labs aren't back yet, so "39 of 82" doesn't move
+})();
+
 export { DAYS, FULL, ACC, LK, LP, LS, DATA, ZIPS, MAX_MILES, PZ, SZ, LAST_NAMES, HAS_BENEFIT, TODAY_D, PANTRY_KINDS, HAVE_ITEMS, HAVE_HINTS, LBS_CATS, LBS_HIST, VNAMES, VDAYS, seedVisitors, ALL3, FOOD_POOL, FOOD_G, FOOD_QUOTA, chooseFor, siteCode, sitePin0, patPhone, SURVEY, SHARES_LIST, GEN_IDWG, BASE_SRC_N, PITT_ZIPS, DAY_WORDS, daysFrom, LIST_SAMPLE, KIND_OPTS, SURVEY_SEED, miles, h, KIND, ALL_LIMITS, INFO_LIMITS, RECIPES, recipesFor, IDWG_LIMIT, LAB_RED, LAB_GREEN, LAB_RED_T, LAB_GREEN_T, IDWG, idwgCard, ORDER, money, uniq };

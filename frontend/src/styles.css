@@ -13,11 +13,11 @@ summary::-webkit-details-marker { display: none; }
 .eyebrow { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: #7FE3F2; }
 .eyebrow::before { content: ""; width: 18px; height: 2px; background: #2BC4DC; border-radius: 2px; }
 
-.shell { min-height: 100vh; display: flex; flex-wrap: wrap; align-items: stretch; font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif; color: #011A3C; background: #F4F7F9; }
+.shell { line-height: normal; min-height: 100vh; display: flex; flex-wrap: wrap; align-items: stretch; font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif; color: #011A3C; background: #F4F7F9; }
 .content { flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; }
 
 /* Phone fixes: these differ from the prototype on purpose. Wording is unchanged. */
-.shell > * { min-width: 0; }                        /* the sign-in card no longer runs off the left edge */
+.shell > * { min-width: 0; }                        /* wide content no longer pushes the page off the screen */
 input[type="password"] { font-family: system-ui, -apple-system, sans-serif; }  /* the web font drew the dots as "NO GLYPH" boxes */
 @media (max-width: 760px) {
   .content { flex-basis: 100%; }
@@ -27,6 +27,81 @@ input[type="password"] { font-family: system-ui, -apple-system, sans-serif; }  /
 @media (max-width: 480px) {
   .survey-tables { grid-template-columns: minmax(0, 1fr) !important; }
 }
+
+/* The real sign-in screen (Amplify Authenticator), in the prototype's look */
+:root {
+  --amplify-fonts-default-variable: "Inter", system-ui, sans-serif;
+  --amplify-fonts-default-static: "Inter", system-ui, sans-serif;
+  --amplify-components-button-primary-background-color: #011A3C;
+  --amplify-components-button-primary-hover-background-color: #022B5C;
+  --amplify-components-button-primary-focus-background-color: #022B5C;
+  --amplify-components-button-primary-active-background-color: #022B5C;
+  --amplify-components-button-link-color: #011A3C;
+  --amplify-components-button-link-hover-color: #017A8F;
+  --amplify-components-button-link-hover-background-color: #E2F4F7;
+  --amplify-components-tabs-item-active-color: #017A8F;
+  --amplify-components-tabs-item-active-border-color: #0198B0;
+  --amplify-components-tabs-item-color: #3B4A5E;
+  --amplify-components-fieldcontrol-border-color: #CFD8E0;
+  --amplify-components-fieldcontrol-focus-border-color: #0198B0;
+  --amplify-components-fieldcontrol-focus-box-shadow: 0 0 0 2px #0198B0;
+  --amplify-components-authenticator-router-border-width: 0;
+  --amplify-components-authenticator-router-box-shadow: none;
+  --amplify-radii-small: 10px;
+  --amplify-radii-medium: 10px;
+}
+[data-amplify-authenticator] {
+  min-height: 100vh;
+  padding: 48px 20px;
+  align-content: center;
+  background: radial-gradient(700px 360px at 85% -10%, rgba(1,152,176,0.45), transparent 70%), radial-gradient(600px 320px at 0% 110%, rgba(43,196,220,0.18), transparent 70%), #011A3C;
+}
+[data-amplify-authenticator] [data-amplify-container] { width: 100%; max-width: 440px; }
+.signin-brand { padding: 34px 36px 22px; border-radius: 20px 20px 0 0; background: #fff; text-align: center; }
+.signin-brand h1 { margin: 0; }
+.signin-brand img { display: block; height: 58px; width: auto; max-width: 100%; margin: 0 auto; }
+.signin-brand p { margin: 10px 0 0; color: #3B4A5E; font-size: 16px; }
+[data-amplify-authenticator] [data-amplify-router] { border-top: 3px solid #0198B0; border-radius: 0 0 20px 20px; background: #fff; overflow: hidden; }
+[data-amplify-authenticator] .amplify-input { min-height: 48px; background: #F7FAFB; }
+[data-amplify-authenticator] .amplify-button--primary { min-height: 50px; font-size: 16px; font-weight: 600; }
+[data-amplify-authenticator] .amplify-label { font-size: 14px; font-weight: 600; color: #3B4A5E; }
+.signin-note { margin: 22px 0 0; text-align: center; font-size: 14px; line-height: 1.5; color: #C9D6E3; }
+
+/* Account pages: request access, your account, access requests */
+.account-shell { min-height: 100vh; font-family: "Inter", system-ui, sans-serif; font-size: 16px; line-height: 1.5; color: #011A3C; }
+.account-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 24px; background: #011A3C; }
+.account-bar img { width: 184px; height: auto; }
+.account-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.account-links button, .solo-links button { min-height: 44px; padding: 0 4px; border: none; background: none; color: #C9D6E3; font-size: 14px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.solo-links { display: flex; justify-content: center; gap: 16px; margin: 0; padding: 8px; background: #011A3C; }
+.solo { min-height: calc(100vh - 60px); }
+.solo .content aside { display: none !important; }   /* the presenter's notes and "Viewing as" picker */
+.single { max-width: 48rem; margin: 0 auto; padding: 2rem 1.5rem 4rem; }
+.single h2 { margin: 0; font-size: 30px; font-weight: 800; }
+.single h3 { margin: 2rem 0 0.75rem; font-size: 20px; }
+.single p { margin: 0.5rem 0 1rem; }
+.single .muted, .single .lede { color: #46566B; }
+.single .small { font-size: 14px; }
+.single .error { color: #C0392B; font-weight: 600; }
+.single button { min-height: 48px; padding: 0 20px; border: 1px solid #017A8F; border-radius: 12px; background: #017A8F; color: #fff; font-size: 16px; font-weight: 600; cursor: pointer; }
+.single button.quiet { background: #fff; color: #017A8F; }
+.single button:disabled { opacity: 0.55; cursor: default; }
+.single input, .single select, .single textarea { width: 100%; min-height: 48px; padding: 8px 12px; border: 1px solid #CFD8E0; border-radius: 12px; background: #fff; color: #011A3C; font: inherit; font-weight: 400; }
+.single .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 14px; align-items: end; }
+.single .form label, .decision-note { display: grid; gap: 6px; font-size: 14px; font-weight: 600; color: #3B4A5E; }
+.single .form .full { grid-column: 1 / -1; }
+.single .form button { justify-self: start; }
+.notice { padding: 12px 16px; border-radius: 12px; background: #E2F4F7; color: #015F70; }
+.notice.denied { background: #FDE8E8; color: #C0392B; }
+.facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr)); gap: 12px; margin: 1rem 0; }
+.facts dt { color: #46566B; font-size: 13px; }
+.facts dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.ref-list { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.ref-card { padding: 16px 18px; border: 1px solid #E8EDF1; border-radius: 16px; background: #fff; }
+.ref-head { display: flex; justify-content: space-between; gap: 16px; }
+.decision-note { margin-top: 12px; }
+.decision { display: flex; gap: 8px; margin-top: 12px; }
+.past { padding-left: 1.25rem; }
 
 /* The paper pickup card */
 .ps{font-family:'Inter',system-ui,sans-serif;color:#000;line-height:1.35}

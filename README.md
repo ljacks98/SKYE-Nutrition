@@ -2,7 +2,16 @@
 
 TrueMatch matches dialysis patients to food resources that fit their kidney diet: pantries, meal delivery and mobile markets. This site is the live demo. It matches the "TrueMatch Revamped" prototype.
 
-This is a demo. Everything runs in the browser with made-up patients and numbers. Nothing is saved, texted, emailed or sent to a server, and reloading the page starts over. The sign-in page is part of the demo: any email and password works, so **anyone with the link can open every view**.
+This is a demo with made-up patients and numbers. **The accounts are real:** people sign in through Amazon Cognito, and an admin approves each account before it can open anything. The screens past the sign-in run in the browser, so nothing done in them is saved, texted or emailed, and reloading the page starts over.
+
+| Account | Opens |
+|---|---|
+| Not approved yet | Only the request access page |
+| Care manager or dietitian | Plan or clinic, Organization results |
+| Food partner | Their partner app |
+| Patient | Their patient app |
+| Full demo | Every view |
+| Admin | Every view, plus Access requests |
 
 ## Views
 
@@ -12,22 +21,27 @@ This is a demo. Everything runs in the browser with made-up patients and numbers
 | Food partner | Pantries and meal vendors: site code and PIN, check in, referrals, this week, monthly report |
 | Patient card | Patients: sign-in link, pickup card, food list, recipes, Tell us |
 | Organization results | Plan and clinic directors (illustrative numbers) |
-| Resource health | Admin only: choose Admin · Pat Lee under "Signed in as" |
+| Resource health | Full demo and admin accounts: choose Admin · Pat Lee under "Signed in as" |
 
 ## Where things are
 
 | File | What it does |
 |---|---|
+| `frontend/src/main.jsx` | The sign-in page and the Cognito connection |
+| `frontend/src/Gate.jsx` | Decides which views each account type can open |
+| `frontend/src/Access.jsx` | Request access, Account, and Access requests pages |
 | `frontend/src/TrueMatchDemo.jsx` | The demo's state, matching rules and click handlers |
 | `frontend/src/data.js` | Sample patients, food resources, foods and recipes |
 | `frontend/src/marks.js` | Status badges, reliability scoring and the QR code |
 | `frontend/src/screens/` | One file per screen. Edit wording and layout here |
 | `frontend/src/styles.css` | Base styles, phone fixes and print styles |
-| `backend/` | The earlier AWS backend (accounts, database). The site no longer uses it |
+| `backend/` | The AWS backend. The site uses it for accounts and access requests |
 
 ## On purpose, different from the prototype
 
-- Phones: the sign-in card fits the screen, password dots use the system font, the survey tables stack, and the Resource health legend wraps.
+- The sign-in page is the real one, so it has Create Account and doesn't have "Sign in with your clinic account".
+- 80 patients are picked up, 23 sent and 22 need a match, as the written spec asks (see the end of `data.js`).
+- Phones: password dots use the system font, the survey tables stack, and the Resource health legend wraps.
 - Printing a pickup card gives only the card, with no blank pages after it.
 
 ## Brand
@@ -40,13 +54,10 @@ Amplify is connected to this repo's `main` branch. Merging a change to `frontend
 
 ```bash
 cd frontend
+cp .env.example .env      # then paste in ApiUrl, UserPoolId and UserPoolClientId from the backend stack's Outputs
 npm install
 npm run dev               # then open http://localhost:5173
 ```
-
-# The earlier backend (not used by the site)
-
-The version of the site before this one had real accounts and a database on AWS. Its website code is in the git history before the `match-revamped-prototype` branch. The notes below are kept for that version.
 
 ## Changing the backend
 

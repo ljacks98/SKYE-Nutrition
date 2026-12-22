@@ -76,42 +76,46 @@ export default function Sidebar({ v }) {
               borderTop: "1px solid rgba(255,255,255,0.12)",
             }}
           >
-            <label
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: "8px",
-                fontSize: "12px",
-                fontWeight: "600",
-                letterSpacing: "0.1em",
-                textTransform: "uppercase",
-                color: "#8FA3B8",
-              }}
-            >
-              Signed in as
-              <select
-                value={v.role}
-                onChange={v.onRole}
+            {v.presenter ? (
+              <label
                 style={{
-                  minHeight: "44px",
-                  fontSize: "14px",
-                  letterSpacing: "0",
-                  textTransform: "none",
-                  padding: "0 10px",
-                  border: "1px solid rgba(255,255,255,0.18)",
-                  borderRadius: "10px",
-                  background: "rgba(255,255,255,0.08)",
-                  color: "#fff",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "8px",
+                  fontSize: "12px",
+                  fontWeight: "600",
+                  letterSpacing: "0.1em",
+                  textTransform: "uppercase",
+                  color: "#8FA3B8",
                 }}
               >
-                <option value="cm" style={{ color: "#011A3C" }}>
-                  Social worker · Jordan
-                </option>
-                <option value="admin" style={{ color: "#011A3C" }}>
-                  Admin · Pat Lee
-                </option>
-              </select>
-            </label>
+                Signed in as
+                <select
+                  value={v.role}
+                  onChange={v.onRole}
+                  style={{
+                    minHeight: "44px",
+                    fontSize: "14px",
+                    letterSpacing: "0",
+                    textTransform: "none",
+                    padding: "0 10px",
+                    border: "1px solid rgba(255,255,255,0.18)",
+                    borderRadius: "10px",
+                    background: "rgba(255,255,255,0.08)",
+                    color: "#fff",
+                  }}
+                >
+                  <option value="cm" style={{ color: "#011A3C" }}>
+                    Social worker · Jordan
+                  </option>
+                  <option value="admin" style={{ color: "#011A3C" }}>
+                    Admin · Pat Lee
+                  </option>
+                </select>
+              </label>
+            ) : (
+              <span style={{ fontSize: "14px", color: "#C9D6E3" }}>Signed in as {v.userLabel}</span>
+            )}
             <div style={{ display: "flex", gap: "8px" }}>
               <button
                 className="hv-4"
@@ -149,6 +153,10 @@ export default function Sidebar({ v }) {
               >
                 Sign out
               </button>
+            </div>
+            <div className="account-links">
+              {v.openRequests && <button onClick={v.openRequests}>Access requests</button>}
+              <button onClick={v.openAccount}>Account</button>
             </div>
           </div>
         </div>

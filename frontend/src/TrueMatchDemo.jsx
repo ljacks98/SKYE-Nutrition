@@ -1,9 +1,9 @@
 // The whole demo: state, matching logic and click handlers (renderVals), ported from the TrueMatch prototype.
-// Everything runs in the browser with made-up data. Nothing is saved, sent or shared.
+// The screens run in the browser with made-up data: nothing done in them is saved, sent or shared.
+// Who can open them is decided by the real sign-in and admin approval in Gate.jsx.
 import React from "react";
 import { DAYS, FULL, ACC, LK, LP, LS, DATA, ZIPS, MAX_MILES, TODAY_D, PANTRY_KINDS, HAVE_ITEMS, HAVE_HINTS, LBS_CATS, LBS_HIST, seedVisitors, FOOD_G, chooseFor, siteCode, sitePin0, patPhone, SURVEY, BASE_SRC_N, PITT_ZIPS, daysFrom, LIST_SAMPLE, KIND_OPTS, SURVEY_SEED, miles, h, KIND, ALL_LIMITS, recipesFor, IDWG_LIMIT, LAB_RED, LAB_GREEN, LAB_RED_T, LAB_GREEN_T, IDWG, idwgCard, ORDER, money, uniq } from "./data.js";
 import { statusOf, badge, fmtDate, computeHealth, hStatus, qrSvg } from "./marks.js";
-import SignIn from "./screens/SignIn.jsx";
 import Sidebar from "./screens/Sidebar.jsx";
 import Printout from "./screens/Printout.jsx";
 import Clinic from "./screens/Clinic.jsx";
@@ -14,7 +14,7 @@ import OrgResults from "./screens/OrgResults.jsx";
 
 function initial(props){
   DATA.sources.length=BASE_SRC_N;
-  return {signedIn:false,contacts:{},ceVia:'text',patVia:null,patEmailIn:'',phoneEdit:null,phoneIn:'',phoneErr:'',phoneResent:null,patAuth:{},patStep:'phone',patPhoneIn:'',patCodeIn:'',faceAsk:false,joined:{},pins:{},joinCode:'',joinPin:'',joinErr:'',rf:null,sf:null,sugThanks:false,addedMsg:'',suggestions:[{id:'G1',name:'Hope Street Community Pantry',city:'Greenville, Pitt County',link:'',hours:'Wednesday evenings',by:'Dana R. · social worker, Greenville clinic',sample:true}],tab:props.startTab||'clinic',selId:'',partnerId:'',fpView:'list',fpCode:'',fpDone:null,cardId:'',cardTab:'card',attFilter:null,hFilter:null,survey:{},surveyOpen:false,surveyDraft:{},recipeId:'',recipeQuery:'',printOpen:false,
+  return {contacts:{},ceVia:'text',patVia:null,patEmailIn:'',phoneEdit:null,phoneIn:'',phoneErr:'',phoneResent:null,patAuth:{},patStep:'phone',patPhoneIn:'',patCodeIn:'',faceAsk:false,joined:{},pins:{},joinCode:'',joinPin:'',joinErr:'',rf:null,sf:null,sugThanks:false,addedMsg:'',suggestions:[{id:'G1',name:'Hope Street Community Pantry',city:'Greenville, Pitt County',link:'',hours:'Wednesday evenings',by:'Dana R. · social worker, Greenville clinic',sample:true}],tab:props.startTab||'clinic',selId:'',partnerId:'',fpView:'list',fpCode:'',fpDone:null,cardId:'',cardTab:'card',attFilter:null,hFilter:null,survey:{},surveyOpen:false,surveyDraft:{},recipeId:'',recipeQuery:'',printOpen:false,
     fpSection:'home',visitors:seedVisitors(),ciQuery:'',ciForm:false,ciEdit:'',edName:'',edPhone:'',edSize:'',edExtra:[],nvExtra:[],nvName:'',nvPhone:'',nvSize:'',ciErr:'',reportOpen:false,
     lbsDraft:{},lbsSent:{S3:{produce:210},S4:{meat:80,produce:150,bread:65,dry:120},S7:{produce:95,dairy:40}},
     weekStatus:{},weekDraft:{},weekSent:{S3:{items:['Fresh produce'],when:'Sent this morning'},S4:{items:['Chicken, turkey or fish','Eggs','No-salt-added canned goods'],when:'Sent this morning'},S7:{items:['Fresh produce','Eggs'],when:'Sent this morning'}},cost:'15000',
@@ -43,7 +43,7 @@ export default class TrueMatchDemo extends React.Component {
       if(r){S={...S,...r};S.patients=S.patients.map(x=>x.id===p.id&&x.status==='Sent'?{...x,sentAgo:1}:x);}});
     return S;}
   autoRematch(pid,reason,by){this.setState(S=>this.rematchIn(S,pid,reason,by));}
-  state=this.seedRematch(initial(this.props));
+  state=this.seedRematch({...initial(this.props),...this.props.start});
   costRef=React.createRef();
   update(id,fn){this.setState(s=>({patients:s.patients.map(p=>p.id===id?fn(p):p)}));}
   foodsOf(p){
@@ -509,12 +509,12 @@ export default class TrueMatchDemo extends React.Component {
       {text:'Sign in as Admin. Resource health shows partners paused for a recheck. Tap Verified today on Ripe for Revival – Tarboro.',done:!!st.verif.S3,goLabel:'Go to Resource health',go:()=>this.setState({role:'admin',tab:'health'})}
     ].map((s,i)=>({...s,mark:s.done?'✓':String(i+1),ring:s.done?'#2BC4DC':'rgba(255,255,255,0.45)',fill:s.done?'#2BC4DC':'transparent',numColor:s.done?'#011A3C':'#fff'}));
 
-    const tabs=[['clinic','Plan or clinic'],['partner','Food partner'],['card','Patient card'],['org','Organization results']].concat(st.role==='admin'?[['health','Resource health'+(hAlerts.length?` (${hAlerts.length})`:'')]]:[]).map(([k,label])=>{const on=st.tab===k;
+    const tabs=[['clinic','Plan or clinic'],['partner','Food partner'],['card','Patient card'],['org','Organization results']].filter(([k])=>this.props.presenter||k==='clinic'||k==='org').concat(st.role==='admin'?[['health','Resource health'+(hAlerts.length?` (${hAlerts.length})`:'')]]:[]).map(([k,label])=>{const on=st.tab===k;
       return {label,bar:on?'#2BC4DC':'transparent',bg:on?'rgba(43,196,220,0.16)':'transparent',color:on?'#FFFFFF':'#B9C7D6',
         go:()=>this.setState(s=>({tab:k,sawCard:s.sawCard||(k==='card'&&(s.cardId||s.selId||'P-101')==='P-101'&&ORDER[D.status]>=1),
           sawClinicAfter:s.sawClinicAfter||(k==='clinic'&&s.selId==='P-101'&&D.status==='Picked up')}))};});
 
-    return {tabs,reset:()=>this.setState({...initial(this.props),signedIn:true}),notSignedIn:!st.signedIn,isSignedIn:!!st.signedIn,signIn:()=>this.setState({signedIn:true,tab:'clinic'}),signOut:()=>this.setState({signedIn:false}),forgotMsg:!!st.forgot,forgot:()=>this.setState({forgot:true}),
+    return {tabs,reset:()=>this.setState({...initial(this.props),...this.props.start}),signOut:this.props.signOut,presenter:!!this.props.presenter,userLabel:this.props.userLabel,openAccount:this.props.openAccount,openRequests:this.props.openRequests,
       guideOpen:st.guideOpen,guideArrow:st.guideOpen?'▾':'▸',toggleGuide:()=>this.setState(s=>({guideOpen:!s.guideOpen})),guide:steps,guideDone:steps.filter(s=>s.done).length,guideTotal:steps.length,
       role:st.role,onRole:e=>{const role=e.target.value;this.setState(s=>({role,tab:role!=='admin'&&s.tab==='health'?'clinic':s.tab}));},
       isHealth:st.tab==='health'&&st.role==='admin',health:healthShown,healthLegend,hFiltered:!!st.hFilter,hFilterText:st.hFilter?`Showing ${healthShown.length} ${st.hFilter} of ${health.length} food resources`:'',hNone:!healthShown.length,hClear:()=>this.setState({hFilter:null}),hAlerts,hasAlerts:hAlerts.length>0,
@@ -529,7 +529,8 @@ export default class TrueMatchDemo extends React.Component {
   }
   render() {
     const v = this.renderVals();
-    if (v.notSignedIn) return <div className="shell"><SignIn v={v} /></div>;
+    // Food partner and patient accounts see only their own app.
+    if (this.props.solo) return <div className="shell solo"><div className="content">{v.isPartner ? <FoodPartner v={v} /> : <PatientCard v={v} />}</div></div>;
     return (
       <div className="shell">
         <Sidebar v={v} />
