@@ -16,10 +16,11 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { CognitoIdentityProviderClient, AdminAddUserToGroupCommand, AdminRemoveUserFromGroupCommand } from "@aws-sdk/client-cognito-identity-provider";
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
 import { randomUUID, randomInt } from "node:crypto";
+import { screens, siteIdOf, patientIdOf } from "./screens.mjs";
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}), { marshallOptions: { removeUndefinedValues: true } });
 const cognito = new CognitoIdentityProviderClient({});
-const { PATIENTS_TABLE, SESSIONS_TABLE, REFERRALS_TABLE, REQUESTS_TABLE, PARTNERS_TABLE, PANTRY_TABLE, USER_POOL_ID } = process.env;
+const { PATIENTS_TABLE, SESSIONS_TABLE, REFERRALS_TABLE, REQUESTS_TABLE, PARTNERS_TABLE, PANTRY_TABLE, USER_POOL_ID, SCREENS_TABLE, SCREENS_PANTRY_TABLE } = process.env;
 
 const ROLES = ["care-manager", "food-partner", "patient"];
 const REQUESTABLE = [...ROLES, "demo", "admin"]; // what a person can ask an admin for; demo = see every view
@@ -1186,6 +1187,18 @@ export const handler = async (event) => {
         write(PANTRY_TABLE, data.pantry), write(SESSIONS_TABLE, data.sessions),
       ]);
       return reply(200, { patients: data.patients.length, referrals: data.referrals.length, partners: data.partners.length - 1, visitors: data.pantry.filter((x) => x.kind === "visitor").length });
+    }
+
+    // The current screens save and share their changes here. See screens.mjs for who may read and change what.
+    case "GET /screens":
+    case "POST /screens":
+    case "POST /screens/reset": {
+      const all = who.demo || who.admin;
+      const me = { email: who.email, all, staff: staff() };
+      if (!all && is("food-partner")) me.siteId = siteIdOf((await getRequest(who.sub))?.partnerId);
+      if (!all && is("patient")) me.patientId = patientIdOf((await patientFor(who))?.name);
+      const store = { scan: scanAll, get: getItem, put: putItem, clear: clearTable };
+      return reply(...await screens(event.routeKey, me, body, store, { referral: SCREENS_TABLE, pantry: SCREENS_PANTRY_TABLE }));
     }
 
     default:

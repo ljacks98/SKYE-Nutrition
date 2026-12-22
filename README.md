@@ -1,85 +1,67 @@
 # TrueMatch
 
-TrueMatch matches dialysis patients to food resources that fit their kidney diet, treatment schedule and location, then confirms they got the food. The site mirrors the original TrueMatch demo, in the TrueMatch brand.
+TrueMatch matches dialysis patients to food resources that fit their kidney diet: pantries, meal delivery and mobile markets. This site is the live demo. It matches the "TrueMatch Revamped" prototype.
 
-This is a demo. Use made-up patients only (see [Before you store real patient data](#before-you-store-real-patient-data)).
+This is a demo with made-up patients and numbers. **The accounts are real:** people sign in through Amazon Cognito, and an admin approves each account before it can open anything. What people do in the screens is saved to the database and shared with everyone allowed to see it, usually within 10 seconds. No real texts or emails are sent.
 
-## Who sees what
+| Account | Opens |
+|---|---|
+| Not approved yet | Only the request access page |
+| Care manager or dietitian | Plan or clinic, Organization results |
+| Food partner | Their partner app |
+| Patient | Their patient app |
+| Full demo | Every view |
+| Admin | Every view, plus Access requests |
 
-| Account | Views | Sees |
-|---|---|---|
-| Care manager or dietitian | Plan or clinic, Organization results | Patients, matches, referrals, labs. Results as totals only |
-| Admin | Everything above, plus Resource health and Access requests | Partner reliability scores, never shown to care managers |
-| Food partner (pantry, mobile market, meal delivery) | Their partner app | Referral codes and days. A food list only if the patient shares it. Never names, conditions or labs |
-| Patient | Their patient card | Their own pickup card, food list, recipes and Tell us |
-| Full demo | Every view, with a demo guide and Reset demo | Food partner and patient screens in a phone frame, with "Viewing as (demo)" |
+## Views
 
-Three rules hold everywhere. Food partners see codes, not people. Pantry check-in data belongs to the pantry and never links to referrals, clinics, plans or health data (it lives in its own table). When a referral fails, TrueMatch rematches the patient on its own and tells the care manager.
+| View | Who it's for |
+|---|---|
+| Plan or clinic | Social workers and dietitians: patients, matches, referrals, labs, printout |
+| Food partner | Pantries and meal vendors: site code and PIN, check in, referrals, this week, monthly report |
+| Patient card | Patients: sign-in link, pickup card, food list, recipes, Tell us |
+| Organization results | Plan and clinic directors (illustrative numbers) |
+| Resource health | Full demo and admin accounts: choose Admin · Pat Lee under "Signed in as" |
 
-## How it fits together
-
-```
-Browser (React app, hosted on AWS Amplify)
-   │  1. Sign in ───────────────▶ Amazon Cognito (admin-approved accounts, MFA optional for the demo)
-   │  2. Every request carries the sign-in token
-   ▼
-API Gateway (HTTP API) ── refuses any request without a valid token
-   ▼
-Lambda: backend/src/app.mjs ── matching, rematch, texts, input checks, audit log
-   ▼
-DynamoDB ── referral side: Patients, Sessions, Referrals, Partners (with settings)
-            pantry side:   Pantry (visitors, check-ins, pounds), never joined with the referral side
-            Access requests
-```
+## Where things are
 
 | File | What it does |
 |---|---|
-| `frontend/src/App.jsx` | Staff header, "Signed in as" switch, Reset demo, demo guide, tabs, phone-frame pages |
-| `frontend/src/Clinic.jsx` | Plan or clinic: needs attention, patient list, details, matches, referral box, food lists, labs |
-| `frontend/src/Printout.jsx` | Paper copy for patients without a phone (US Letter) |
-| `frontend/src/PartnerApp.jsx` | Food partner app: Check in, Referrals with QR scan, This week, Monthly report |
-| `frontend/src/PatientCard.jsx` | Patient card: My card, What to pick, Recipes, Tell us (with the after-pickup survey) |
-| `frontend/src/OrgResults.jsx` | Organization results and the savings estimate |
-| `frontend/src/ResourceHealth.jsx` | Partner reliability scores, alerts, Verified today, the response-time setting |
-| `frontend/src/recipes.js` | The ten kidney-friendly recipes |
-| `frontend/src/xlsx.js` | Writes the monthly report spreadsheet |
-| `frontend/src/styles.css` | All styling. Brand colors and fonts are the variables at the top |
-| `backend/template.yaml` | Every AWS resource, in one file (AWS SAM) |
-| `backend/src/app.mjs` | The API, matching rules and the sample data |
+| `frontend/src/main.jsx` | The sign-in page and the Cognito connection |
+| `frontend/src/Gate.jsx` | Decides which views each account type can open |
+| `frontend/src/Access.jsx` | Request access, Account, and Access requests pages |
+| `frontend/src/TrueMatchDemo.jsx` | The demo's state, matching rules and click handlers |
+| `frontend/src/data.js` | Sample patients, food resources, foods and recipes |
+| `frontend/src/sync.js` | Saves changes to the database and picks up other people's |
+| `frontend/src/marks.js` | Status badges, reliability scoring and the QR code |
+| `frontend/src/screens/` | One file per screen. Edit wording and layout here |
+| `frontend/src/styles.css` | Base styles, phone fixes and print styles |
+| `backend/` | The AWS backend. `src/screens.mjs` saves the screens and decides who may read and change what; `src/app.mjs` handles accounts and access requests (its older routes served the previous website) |
 
-## Matching and automatic rematch
+## On purpose, different from the prototype
 
-A partner matches only if it passes every check. Each failed check is shown under "Why other partners didn't match": couldn't fill this patient last time, open only on treatment days, too far (over 25 miles, pickup only), doesn't deliver to the ZIP, missing a diet tag the patient needs, pickup only when the patient needs delivery, needs a meal benefit the patient lacks, paused for a recheck, or set to Low or Closed this week. Matches are ranked: no meal benefit needed, reliable (50%+), more on this week's checklist, pickup or delivery preference, closest, soonest open day that isn't a treatment day, then higher score. When nothing passes, up to three closest options appear with what they miss, a workaround and Send anyway.
-
-When a partner taps Couldn't fill, or a patient reports the place was closed, they didn't have what was needed, the food wasn't right for their diet, or they couldn't get there, the partner is ruled out for that patient and the next best match gets a new code right away. The care manager sees "Rematched automatically" with what happened. If nothing fits, the patient shows Couldn't fill with the closest options. A care manager's own send clears the Rematched label.
-
-## Food partner app
-
-Pantries and mobile markets get Check in (one check-in for every visitor, referred or not, with custom fields), Referrals (scan the patient's QR, Picked up, Couldn't fill), This week (Open, Low or Closed, the checklist that feeds matching, and pounds for the food bank) and a Monthly report with a spreadsheet download (counts only). Meal delivery services get Referrals and a status-only This week. Low or Closed pauses new referrals. An admin links each food partner account to its partner when approving access.
-
-## Patient card, texts and survey
-
-The patient card has My card (QR code, where and when, no name because the partner sees it), What to pick (Choose and Skip lists, and a switch to share them with the food partner), Recipes (only those that fit all of the patient's limits) and Tell us. After pickup, Tell us also asks a few optional questions: how manageable getting the food was, how easy it was to cook, whether it helped their diet, how it went, how they got there and whether they'll need a ride next time. Answers show on the referral for the care manager and as counts on Organization results.
-
-With the patient's agreement, TrueMatch texts the place, day and code when food is set up or rematched, and after pickup. Care managers can send a reminder. Patients reply 1, 2 or STOP; TrueMatch isn't a chat. Texts never mention diagnoses or diet. In the demo, texts are recorded instead of sent, and the Patient card tab shows them with Reply buttons. Sending real texts needs a registered number in AWS End User Messaging SMS (`sendText` in `backend/src/app.mjs`).
-
-## Diagnoses, sessions and results
-
-Each patient's page also keeps three things from the earlier build. Diagnoses and health plan suggest diet limits (dialysis: low potassium, low phosphorus, low sodium and a fluid limit; diabetes: diabetes-friendly; high blood pressure: low sodium) and a meal benefit when the plan lists one. Treatment sessions log weights and blood pressure and flag readings worth a second look. Organization results combine the sample patients with illustrative figures for everyone else; the hospital and emergency numbers stay illustrative until a data source is agreed.
+- The sign-in page is the real one, so it has Create Account and doesn't have "Sign in with your clinic account".
+- 80 patients are picked up, 23 sent and 22 need a match, as the written spec asks (see the end of `data.js`).
+- Phones: password dots use the system font, the survey tables stack, and the Resource health legend wraps.
+- Printing a pickup card gives only the card, with no blank pages after it.
 
 ## Brand
 
-The site follows the TrueMatch Resource Navigator brand guides. The logo is in `frontend/public`. Colors are Deep Navy `#011A3C` (primary, text, buttons), Teal `#0198B0` (accents, never body text), White, and Light Gray `#DDE3E8` (borders), set as variables at the top of `frontend/src/styles.css`. Type is Montserrat for titles and Inter for everything else, loaded from `@fontsource`.
+The site follows the TrueMatch Resource Navigator brand guides. The logos are in `frontend/public`. Colors are Deep Navy `#011A3C` (primary, text, buttons), Teal `#0198B0` (accents, never body text), White, and Light Gray `#DDE3E8` (borders), set as variables at the top of `frontend/src/styles.css`. Type is Montserrat for titles and Inter for everything else, loaded from `@fontsource`.
 
-## Sample data
+## What is saved
 
-Reset demo clears the referral side and the pantry side and loads the sample from the TrueMatch spec: 8 Edgecombe and Nash County food partners, 20 patients with labs, 35 pantry visitors, weekly checklists and pounds, and 60-day reliability counts. All names and figures are fictional; partner details are examples to confirm with each partner. Dates follow today's date instead of a fixed day, so pantry visits land in the current month and "today" is the real day.
+The sample patients and food resources ship with the website (`data.js`). The database holds only what people changed, in two tables that are never joined: `ScreensTable` (matches, referrals, contacts, food lists, surveys, suggestions, partner status) and `ScreensPantryTable` (visitors, check-ins, pounds). Food partners get codes, never names or contact details. Care managers can't read pantry visitors. Patients get only their own details.
+
+**Reset demo** is for Full demo and admin accounts. It clears both tables for everyone and doesn't touch accounts.
+
+If the backend hasn't been deployed with these tables yet, the screens still work and say "Changes aren't being saved yet".
+
+Before real patient data: the matching and automatic rematch run in the browser, so move them into the backend, and take the sample data out of the website.
 
 ## Changing the website
 
-Amplify is connected to this repo's `main` branch. Commit a change to anything in `frontend/` and Amplify rebuilds and publishes the site in about 3 minutes. Watch progress in the AWS console under Amplify → TrueMatch → main.
-
-To try changes on your computer first:
+Amplify is connected to this repo's `main` branch. Merging a change to `frontend/` rebuilds and publishes the site. To try changes first:
 
 ```bash
 cd frontend
@@ -87,8 +69,6 @@ cp .env.example .env      # then paste in ApiUrl, UserPoolId and UserPoolClientI
 npm install
 npm run dev               # then open http://localhost:5173
 ```
-
-The website's three `VITE_` values are also saved as environment variables on the Amplify app, so the hosted site doesn't need a `.env` file.
 
 ## Changing the backend
 

@@ -1,26 +1,17 @@
 import { fetchAuthSession } from "aws-amplify/auth";
 
-// For demo and admin accounts only: which view to open, and which patient or food partner to view as.
-// The server ignores these headers for everyone else.
-export const demoView = { role: "", patientId: "", partnerId: "" };
-
-// Calls the backend: POST when you pass a body, GET otherwise. `as` overrides the view for one call, e.g.
-// { role: "food-partner", partnerId } for the phone frame on the Food partner tab.
+// Calls the backend for accounts and access requests: POST when you pass a body, GET otherwise.
 // The signed-in user's token goes in the Authorization header; without it, API Gateway refuses the request.
-export async function api(path, body, as) {
+export async function api(path, body) {
   const { tokens } = await fetchAuthSession(); // refreshes the token automatically when it expires
-  const headers = { Authorization: `Bearer ${tokens.idToken}`, "Content-Type": "application/json" };
-  const view = { ...demoView, ...as };
-  if (view.role) headers["X-View-As"] = view.role;
-  if (view.patientId) headers["X-Patient-Id"] = view.patientId;
-  if (view.partnerId) headers["X-Partner-Id"] = view.partnerId;
+  if (!tokens?.idToken) throw new Error("Your sign-in has ended. Sign out, then sign in again.");
   const res = await fetch(import.meta.env.VITE_API_URL + path, {
     method: body ? "POST" : "GET",
-    headers,
+    headers: { Authorization: `Bearer ${tokens.idToken}`, "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error ?? data.message ?? "Request failed.");
+  if (!res.ok) throw Object.assign(new Error(data.error ?? data.message ?? "Request failed."), { status: res.status });
   return data;
 }
 
