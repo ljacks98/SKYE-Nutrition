@@ -1,0 +1,15 @@
+/* Hover styles. !important because the resting styles are inline. */
+.hv-1:hover { background:#022B5C !important; }
+.hv-2:hover { background:#E2F4F7 !important; }
+.hv-3:hover { background:rgba(43,196,220,0.26) !important; }
+.hv-4:hover { background:rgba(255,255,255,0.08) !important; }
+.hv-5:hover { background:#fff !important; transform:translateY(-2px) !important; }
+.hv-6:hover { background:#F1F5F8 !important; }
+.hv-7:hover { z-index:1 !important; transform:translateY(-1px) !important; box-shadow:0 8px 18px -8px rgba(1,26,60,0.22) !important; }
+.hv-8:hover { text-decoration:underline !important; }
+.hv-9:hover { background:#F4F7F9 !important; }
+.hv-10:hover { background:#01687A !important; }
+.hv-11:hover { background:#EEF3F6 !important; }
+.hv-12:hover { border-color:#011A3C !important; color:#011A3C !important; }
+.hv-13:hover { background:#F6F9FB !important; }
+.hv-14:hover { background:#5FD6E8 !important; }
