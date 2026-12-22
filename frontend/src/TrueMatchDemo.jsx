@@ -57,10 +57,11 @@ export default class TrueMatchDemo extends React.Component {
       onStatus:(saveText,saveProblem)=>{if(this.state.saveText!==saveText)this.setState({saveText,saveProblem});}});
     this.sync.start();
   }
-  componentDidUpdate(){ // send whatever this person just changed; what arrived from the database is already in this.shared
+  componentDidUpdate(_,prev){ // send whatever this person just changed; what arrived from the database is already in this.shared
     const changes=changesBetween(this.shared,this.state);
     this.shared=this.sharedPart(this.state);
     this.sync.push(changes);
+    if(prev.joined!==this.state.joined)this.props.onJoined?.(this.state.joined);
   }
   componentWillUnmount(){this.sync.stop();}
   resetAll=async()=>{

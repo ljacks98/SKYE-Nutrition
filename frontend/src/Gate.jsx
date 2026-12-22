@@ -5,6 +5,11 @@ import { ROLE_LABEL } from "./ui.jsx";
 import { Waiting, Account, AdminRequests } from "./Access.jsx";
 import TrueMatchDemo from "./TrueMatchDemo.jsx";
 
+// A volunteer enters the site code and PIN once per phone or tablet, so remember it on this device.
+const JOINED = "truematch:joined-site";
+const joinedHere = (id) => { try { return localStorage.getItem(JOINED) === id; } catch { return false; } };
+const rememberJoined = (id, joined) => { try { if (joined) localStorage.setItem(JOINED, id); else localStorage.removeItem(JOINED); } catch { /* private browsing */ } };
+
 // Decides what a signed-in person can open. Account types come from the backend; an admin approves each one.
 //   Not approved yet: the request access page
 //   Care manager:     Plan or clinic, Organization results
@@ -51,7 +56,7 @@ export default function Gate({ signOut }) {
   let start = {};
   if (solo && me.role === "food-partner") {
     const id = (DATA.sources.find((s) => s.name === me.partner?.name) ?? DATA.sources.find((s) => s.id === "S4")).id;
-    start = { tab: "partner", partnerId: id, joined: { [id]: true } };
+    start = { tab: "partner", partnerId: id, joined: joinedHere(id) ? { [id]: true } : {} }; // "Join your site" shows once per device
   } else if (solo) {
     const id = (DATA.patients.find((p) => p.full === me.patient?.name) ?? DATA.patients[0]).id;
     start = { tab: "card", cardId: id, patAuth: { [id]: true } };
@@ -68,6 +73,7 @@ export default function Gate({ signOut }) {
           <TrueMatchDemo
             start={start}
             solo={solo}
+            onJoined={start.partnerId ? (joined) => rememberJoined(start.partnerId, !!joined[start.partnerId]) : undefined}
             presenter={presenter}
             userLabel={`${me.name} · ${ROLE_LABEL[me.role] ?? "Care manager"}`}
             signOut={signOut}
