@@ -107,6 +107,24 @@ Resources:
       SSESpecification: { SSEEnabled: true }
       PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
 
+  ScreensTable: # what people change in the current screens, referral side: matches, referrals, contacts, suggestions
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      SSESpecification: { SSEEnabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+
+  ScreensPantryTable: # what people change in the current screens, pantry side: visitors, check-ins and pounds. Never joined with the referral side.
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      SSESpecification: { SSEEnabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+
   # --- API: every route requires a valid sign-in token from the user pool above.
   Api:
     Type: AWS::Serverless::HttpApi
@@ -140,16 +158,18 @@ Resources:
           REQUESTS_TABLE: !Ref AccessRequestsTable
           PARTNERS_TABLE: !Ref PartnersTable
           PANTRY_TABLE: !Ref PantryTable
+          SCREENS_TABLE: !Ref ScreensTable
+          SCREENS_PANTRY_TABLE: !Ref ScreensPantryTable
           USER_POOL_ID: !Ref UserPool
       Policies: # least privilege: read and write records; delete only the made-up demo data that Reset demo reloads
         - Version: "2012-10-17"
           Statement:
             - Effect: Allow
               Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:Query, dynamodb:Scan]
-              Resource: [!GetAtt PatientsTable.Arn, !GetAtt SessionsTable.Arn, !GetAtt ReferralsTable.Arn, !GetAtt PartnersTable.Arn, !GetAtt PantryTable.Arn, !GetAtt AccessRequestsTable.Arn]
+              Resource: [!GetAtt PatientsTable.Arn, !GetAtt SessionsTable.Arn, !GetAtt ReferralsTable.Arn, !GetAtt PartnersTable.Arn, !GetAtt PantryTable.Arn, !GetAtt AccessRequestsTable.Arn, !GetAtt ScreensTable.Arn, !GetAtt ScreensPantryTable.Arn]
             - Effect: Allow # Reset demo only. Remove before real patient data.
               Action: [dynamodb:DeleteItem]
-              Resource: [!GetAtt PatientsTable.Arn, !GetAtt SessionsTable.Arn, !GetAtt ReferralsTable.Arn, !GetAtt PartnersTable.Arn, !GetAtt PantryTable.Arn]
+              Resource: [!GetAtt PatientsTable.Arn, !GetAtt SessionsTable.Arn, !GetAtt ReferralsTable.Arn, !GetAtt PartnersTable.Arn, !GetAtt PantryTable.Arn, !GetAtt ScreensTable.Arn, !GetAtt ScreensPantryTable.Arn]
             - Effect: Allow # admins approve access by adding people to groups
               Action: [cognito-idp:AdminAddUserToGroup, cognito-idp:AdminRemoveUserFromGroup]
               Resource: !GetAtt UserPool.Arn
@@ -183,6 +203,9 @@ Resources:
         TellUs: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /card/tell } }
         PatientSurvey: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /card/survey } }
         DemoSeed: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /demo/seed } }
+        LoadScreens: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /screens } }
+        SaveScreens: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /screens } }
+        ResetScreens: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /screens/reset } }
         RequestAccess: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: /access-requests } }
         ListAccessRequests: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: /access-requests } }
         DecideAccessRequest: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/access-requests/{id}/decision" } }

@@ -117,25 +117,27 @@ export default function Sidebar({ v }) {
               <span style={{ fontSize: "14px", color: "#C9D6E3" }}>Signed in as {v.userLabel}</span>
             )}
             <div style={{ display: "flex", gap: "8px" }}>
-              <button
-                className="hv-4"
-                onClick={v.reset}
-                style={{
-                  flex: "1",
-                  minHeight: "44px",
-                  padding: "0 10px",
-                  whiteSpace: "nowrap",
-                  fontSize: "14px",
-                  fontWeight: "600",
-                  border: "1px solid rgba(255,255,255,0.18)",
-                  background: "transparent",
-                  color: "#fff",
-                  borderRadius: "10px",
-                  cursor: "pointer",
-                }}
-              >
-                ↺ Reset demo
-              </button>
+              {v.presenter && (
+                <button
+                  className="hv-4"
+                  onClick={v.reset}
+                  style={{
+                    flex: "1",
+                    minHeight: "44px",
+                    padding: "0 10px",
+                    whiteSpace: "nowrap",
+                    fontSize: "14px",
+                    fontWeight: "600",
+                    border: "1px solid rgba(255,255,255,0.18)",
+                    background: "transparent",
+                    color: "#fff",
+                    borderRadius: "10px",
+                    cursor: "pointer",
+                  }}
+                >
+                  ↺ Reset demo
+                </button>
+              )}
               <button
                 onClick={v.signOut}
                 style={{
@@ -154,6 +156,9 @@ export default function Sidebar({ v }) {
                 Sign out
               </button>
             </div>
+            <span className={v.saveProblem ? "save-note problem" : "save-note"} role="status">
+              {v.saveText}
+            </span>
             <div className="account-links">
               {v.openRequests && <button onClick={v.openRequests}>Access requests</button>}
               <button onClick={v.openAccount}>Account</button>

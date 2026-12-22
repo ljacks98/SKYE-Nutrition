@@ -2,7 +2,7 @@
 
 TrueMatch matches dialysis patients to food resources that fit their kidney diet: pantries, meal delivery and mobile markets. This site is the live demo. It matches the "TrueMatch Revamped" prototype.
 
-This is a demo with made-up patients and numbers. **The accounts are real:** people sign in through Amazon Cognito, and an admin approves each account before it can open anything. The screens past the sign-in run in the browser, so nothing done in them is saved, texted or emailed, and reloading the page starts over.
+This is a demo with made-up patients and numbers. **The accounts are real:** people sign in through Amazon Cognito, and an admin approves each account before it can open anything. What people do in the screens is saved to the database and shared with everyone allowed to see it, usually within 10 seconds. No real texts or emails are sent.
 
 | Account | Opens |
 |---|---|
@@ -32,10 +32,11 @@ This is a demo with made-up patients and numbers. **The accounts are real:** peo
 | `frontend/src/Access.jsx` | Request access, Account, and Access requests pages |
 | `frontend/src/TrueMatchDemo.jsx` | The demo's state, matching rules and click handlers |
 | `frontend/src/data.js` | Sample patients, food resources, foods and recipes |
+| `frontend/src/sync.js` | Saves changes to the database and picks up other people's |
 | `frontend/src/marks.js` | Status badges, reliability scoring and the QR code |
 | `frontend/src/screens/` | One file per screen. Edit wording and layout here |
 | `frontend/src/styles.css` | Base styles, phone fixes and print styles |
-| `backend/` | The AWS backend. The site uses it for accounts and access requests |
+| `backend/` | The AWS backend. `src/screens.mjs` saves the screens and decides who may read and change what; `src/app.mjs` handles accounts and access requests (its older routes served the previous website) |
 
 ## On purpose, different from the prototype
 
@@ -47,6 +48,16 @@ This is a demo with made-up patients and numbers. **The accounts are real:** peo
 ## Brand
 
 The site follows the TrueMatch Resource Navigator brand guides. The logos are in `frontend/public`. Colors are Deep Navy `#011A3C` (primary, text, buttons), Teal `#0198B0` (accents, never body text), White, and Light Gray `#DDE3E8` (borders), set as variables at the top of `frontend/src/styles.css`. Type is Montserrat for titles and Inter for everything else, loaded from `@fontsource`.
+
+## What is saved
+
+The sample patients and food resources ship with the website (`data.js`). The database holds only what people changed, in two tables that are never joined: `ScreensTable` (matches, referrals, contacts, food lists, surveys, suggestions, partner status) and `ScreensPantryTable` (visitors, check-ins, pounds). Food partners get codes, never names or contact details. Care managers can't read pantry visitors. Patients get only their own details.
+
+**Reset demo** is for Full demo and admin accounts. It clears both tables for everyone and doesn't touch accounts.
+
+If the backend hasn't been deployed with these tables yet, the screens still work and say "Changes aren't being saved yet".
+
+Before real patient data: the matching and automatic rematch run in the browser, so move them into the backend, and take the sample data out of the website.
 
 ## Changing the website
 

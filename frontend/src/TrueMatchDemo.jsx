@@ -1,7 +1,8 @@
 // The whole demo: state, matching logic and click handlers (renderVals), ported from the TrueMatch prototype.
-// The screens run in the browser with made-up data: nothing done in them is saved, sent or shared.
-// Who can open them is decided by the real sign-in and admin approval in Gate.jsx.
+// The sample data ships with the site. What people change is saved to the database and shared through sync.js.
+// Who can open the screens is decided by the real sign-in and admin approval in Gate.jsx. Texts and emails are not sent.
 import React from "react";
+import { createSync, changesBetween, SHARED } from "./sync.js";
 import { DAYS, FULL, ACC, LK, LP, LS, DATA, ZIPS, MAX_MILES, TODAY_D, PANTRY_KINDS, HAVE_ITEMS, HAVE_HINTS, LBS_CATS, LBS_HIST, seedVisitors, FOOD_G, chooseFor, siteCode, sitePin0, patPhone, SURVEY, BASE_SRC_N, PITT_ZIPS, daysFrom, LIST_SAMPLE, KIND_OPTS, SURVEY_SEED, miles, h, KIND, ALL_LIMITS, recipesFor, IDWG_LIMIT, LAB_RED, LAB_GREEN, LAB_RED_T, LAB_GREEN_T, IDWG, idwgCard, ORDER, money, uniq } from "./data.js";
 import { statusOf, badge, fmtDate, computeHealth, hStatus, qrSvg } from "./marks.js";
 import Sidebar from "./screens/Sidebar.jsx";
@@ -20,6 +21,9 @@ function initial(props){
     weekStatus:{},weekDraft:{},weekSent:{S3:{items:['Fresh produce'],when:'Sent this morning'},S4:{items:['Chicken, turkey or fish','Eggs','No-salt-added canned goods'],when:'Sent this morning'},S7:{items:['Fresh produce','Eggs'],when:'Sent this morning'}},cost:'15000',
     role:'cm',verif:{},extraRecs:[],feedback:{},foodEdits:{},addChoose:'',addSkip:'',limitMenu:false,limitTyped:'',guideOpen:props.guideOpen??true,sawCard:false,sawClinicAfter:false,costEdited:false,patients:JSON.parse(JSON.stringify(DATA.patients))};
 }
+// Suggested links open for admins, so only web addresses are kept.
+const webLink=t=>{const l=(t||'').trim();return !l?'':/^https?:\/\//i.test(l)?l:/^[a-z][a-z0-9+.-]*:/i.test(l)?'':'https://'+l;};
+
 export default class TrueMatchDemo extends React.Component {
   rankFor(p,H,S){
     const PITT_Z=['27834','27858','28590','28530','28513','27828','27811','27879'],inPitt=PITT_Z.includes(p.zip),local=s=>(s.county==='Pitt')===inPitt?0:1,monthly=s=>s.county==='Pitt'&&/(1st|2nd|3rd|4th)/.test(s.openText||'')&&!/weekly/.test(s.openText||'')?1:0;
@@ -43,7 +47,26 @@ export default class TrueMatchDemo extends React.Component {
       if(r){S={...S,...r};S.patients=S.patients.map(x=>x.id===p.id&&x.status==='Sent'?{...x,sentAgo:1}:x);}});
     return S;}
   autoRematch(pid,reason,by){this.setState(S=>this.rematchIn(S,pid,reason,by));}
-  state=this.seedRematch({...initial(this.props),...this.props.start});
+  fresh=()=>({...this.seedRematch(initial(this.props)),addedSources:[],...this.props.start});
+  state={...this.fresh(),saveText:'Loading…',saveProblem:false};
+  sharedPart=s=>Object.fromEntries(SHARED.map(k=>[k,s[k]]));
+  componentDidMount(){
+    this.shared=this.sharedPart(this.state);
+    this.sync=createSync({seed:this.shared,
+      onRecords:next=>{this.shared=next;this.setState(next);},
+      onStatus:(saveText,saveProblem)=>{if(this.state.saveText!==saveText)this.setState({saveText,saveProblem});}});
+    this.sync.start();
+  }
+  componentDidUpdate(){ // send whatever this person just changed; what arrived from the database is already in this.shared
+    const changes=changesBetween(this.shared,this.state);
+    this.shared=this.sharedPart(this.state);
+    this.sync.push(changes);
+  }
+  componentWillUnmount(){this.sync.stop();}
+  resetAll=async()=>{
+    if(!window.confirm('Reset the demo for everyone? This clears everything people have saved in these screens. Accounts are not affected.'))return;
+    if(await this.sync.reset())this.setState(this.fresh());
+  };
   costRef=React.createRef();
   update(id,fn){this.setState(s=>({patients:s.patients.map(p=>p.id===id?fn(p):p)}));}
   foodsOf(p){
@@ -433,20 +456,21 @@ export default class TrueMatchDemo extends React.Component {
      sf.onFile=e=>{const fl=e.target.files&&e.target.files[0];this.setState(s=>({sf:{...s.sf,fileName:fl?fl.name:'',err:''}}));};
      sf.onListNote=e=>{const v=e.target.value;this.setState(s=>({sf:{...s.sf,listNote:v}}));};
      sf.sendList=()=>{const f2=st.sf||{};if(!f2.fileName){this.setState({sf:{...f2,err:'Choose a file to send.'}});return;}
-       this.setState(s=>({sf:null,sugThanks:true,suggestions:(s.suggestions||[]).concat([{id:'L'+Date.now()%100000,isList:true,name:f2.fileName,note:(f2.listNote||'').trim(),by:'Jordan · social worker',rows:LIST_SAMPLE.map(x=>({...x}))}])}));};}
+       this.setState(s=>({sf:null,sugThanks:true,suggestions:(s.suggestions||[]).concat([{id:'L'+Date.now(),at:Date.now(),isList:true,name:f2.fileName,note:(f2.listNote||'').trim(),by:'Jordan · social worker',rows:LIST_SAMPLE.map(x=>({...x}))}])}));};}
 
     rf.save=()=>{const f=st.rf||{};const name=(f.name||'').trim();
       if(!name||!f.zip||!(f.days||[]).length){this.setState({rf:{...f,err:'Add a name, a ZIP and at least one open day.'}});return;}
-      const id='N'+(DATA.sources.length+1),tags=f.tags||[];
+      const id='N'+(100000+Date.now()%900000),tags=f.tags||[];
       const elig=[(f.notes||'').trim(),tags.length?'':'Food on hand not confirmed yet'].filter(Boolean).join(' · ');
-      DATA.sources.push({id,name,addr:(f.addr||'').trim()||ZIPS[f.zip].town,open:DAYS.filter(d=>f.days.includes(d)),mode:f.kind==='renal'?'delivery':(f.mode||'pickup'),
-        hours:(f.hours||'').trim()||'Hours not listed',kind:f.kind||'pantry',elig,tags:tags.length?tags:[LK,LP,LS],zip:f.zip,county:PITT_ZIPS.includes(f.zip)?'Pitt':undefined,added:true});
-      this.setState(s=>({rf:null,addedMsg:name+' was added. It shows as New until it has a few referrals.',suggestions:f.fromSug?(f.fromRow!=null?resolveList((s.suggestions||[]).map(x=>x.id===f.fromSug?{...x,rows:x.rows.map((y,yi)=>yi===f.fromRow?{...y,st:'added'}:y)}:x),f.fromSug):(s.suggestions||[]).map(x=>x.id===f.fromSug?{...x,status:'added'}:x)):s.suggestions}));};
+      const added={id,at:Date.now(),name,addr:(f.addr||'').trim()||ZIPS[f.zip].town,open:DAYS.filter(d=>f.days.includes(d)),mode:f.kind==='renal'?'delivery':(f.mode||'pickup'),
+        hours:(f.hours||'').trim()||'Hours not listed',kind:f.kind||'pantry',elig,tags:tags.length?tags:[LK,LP,LS],zip:f.zip,county:PITT_ZIPS.includes(f.zip)?'Pitt':undefined,added:true};
+      DATA.sources.push(added);
+      this.setState(s=>({addedSources:s.addedSources.concat(added),rf:null,addedMsg:name+' was added. It shows as New until it has a few referrals.',suggestions:f.fromSug?(f.fromRow!=null?resolveList((s.suggestions||[]).map(x=>x.id===f.fromSug?{...x,rows:x.rows.map((y,yi)=>yi===f.fromRow?{...y,st:'added'}:y)}:x),f.fromSug):(s.suggestions||[]).map(x=>x.id===f.fromSug?{...x,status:'added'}:x)):s.suggestions}));};
     rf.start=()=>this.setState({rf:{kind:'pantry',mode:'pickup',days:[],tags:[]},addedMsg:''});
     sf.send=()=>{const f=st.sf||{};const name=(f.name||'').trim();
       const city=(f.city||'').trim();
       if(!name||!city){this.setState({sf:{...f,err:'Add the name and the city or county.'}});return;}
-      this.setState(s=>({sf:null,sugThanks:true,suggestions:(s.suggestions||[]).concat([{id:'G'+((s.suggestions||[]).length+2)+'-'+Date.now()%1000,name,city,link:(f.link||'').trim(),hours:(f.hours||'').trim(),by:'Jordan · social worker'}])}));};
+      this.setState(s=>({sf:null,sugThanks:true,suggestions:(s.suggestions||[]).concat([{id:'G'+Date.now(),at:Date.now(),name,city,link:webLink(f.link),hours:(f.hours||'').trim(),by:'Jordan · social worker'}])}));};
     sf.start=()=>this.setState({sf:{kind:'pantry',mode:'pickup',days:[],tags:[]},sugThanks:false});
     const known=n=>DATA.sources.some(x=>x.name.toLowerCase()===n.toLowerCase());
     const resolveList=(sugList,id)=>sugList.map(x=>{if(x.id!==id||!x.rows)return x;const open=x.rows.some(rw=>!rw.st&&!known(rw.name));if(open)return x;
@@ -459,7 +483,7 @@ export default class TrueMatchDemo extends React.Component {
         verify:()=>this.setState({rf:{name:rw.name,addr:rw.city,zip:Object.keys(ZIPS).find(k=>rw.city.toLowerCase().includes(ZIPS[k].town.toLowerCase()))||'',days:daysFrom(rw.hours),hours:rw.hours,notes:'From a care team list',kind:'pantry',mode:'pickup',tags:[],fromSug:g.id,fromRow:ri},addedMsg:''}),
         dismiss:()=>this.setState(s=>({suggestions:resolveList((s.suggestions||[]).map(x=>x.id===g.id?{...x,rows:x.rows.map((y,yi)=>yi===ri?{...y,st:'dismissed'}:y)}:x),g.id)}))};}),
       dismissAll:()=>this.setState(s=>({suggestions:(s.suggestions||[]).map(x=>x.id===g.id?{...x,status:'dismissed'}:x),reviewList:null})),
-      details:[g.city,g.hours?'Hours: '+g.hours:'Hours unknown'].filter(Boolean).join(' · '),link:g.link||'',hasLink:!!g.link,
+      details:[g.city,g.hours?'Hours: '+g.hours:'Hours unknown'].filter(Boolean).join(' · '),link:g.link||'',hasLink:/^https?:\/\//i.test(g.link||''),
       by:'Suggested by '+g.by,
       verify:()=>{const z=Object.keys(ZIPS).find(k=>g.city&&g.city.toLowerCase().includes(ZIPS[k].town.toLowerCase()))||'';
         this.setState({rf:{name:g.name,addr:g.city,zip:z,days:daysFrom(g.hours),hours:g.hours||'',notes:g.link?'Source: '+g.link:'',kind:'pantry',mode:'pickup',tags:[],fromSug:g.id},addedMsg:''});},
@@ -514,7 +538,7 @@ export default class TrueMatchDemo extends React.Component {
         go:()=>this.setState(s=>({tab:k,sawCard:s.sawCard||(k==='card'&&(s.cardId||s.selId||'P-101')==='P-101'&&ORDER[D.status]>=1),
           sawClinicAfter:s.sawClinicAfter||(k==='clinic'&&s.selId==='P-101'&&D.status==='Picked up')}))};});
 
-    return {tabs,reset:()=>this.setState({...initial(this.props),...this.props.start}),signOut:this.props.signOut,presenter:!!this.props.presenter,userLabel:this.props.userLabel,openAccount:this.props.openAccount,openRequests:this.props.openRequests,
+    return {tabs,reset:this.resetAll,saveText:st.saveText,saveProblem:st.saveProblem,signOut:this.props.signOut,presenter:!!this.props.presenter,userLabel:this.props.userLabel,openAccount:this.props.openAccount,openRequests:this.props.openRequests,
       guideOpen:st.guideOpen,guideArrow:st.guideOpen?'▾':'▸',toggleGuide:()=>this.setState(s=>({guideOpen:!s.guideOpen})),guide:steps,guideDone:steps.filter(s=>s.done).length,guideTotal:steps.length,
       role:st.role,onRole:e=>{const role=e.target.value;this.setState(s=>({role,tab:role!=='admin'&&s.tab==='health'?'clinic':s.tab}));},
       isHealth:st.tab==='health'&&st.role==='admin',health:healthShown,healthLegend,hFiltered:!!st.hFilter,hFilterText:st.hFilter?`Showing ${healthShown.length} ${st.hFilter} of ${health.length} food resources`:'',hNone:!healthShown.length,hClear:()=>this.setState({hFilter:null}),hAlerts,hasAlerts:hAlerts.length>0,
@@ -530,7 +554,7 @@ export default class TrueMatchDemo extends React.Component {
   render() {
     const v = this.renderVals();
     // Food partner and patient accounts see only their own app.
-    if (this.props.solo) return <div className="shell solo"><div className="content">{v.isPartner ? <FoodPartner v={v} /> : <PatientCard v={v} />}</div></div>;
+    if (this.props.solo) return <div className="shell solo"><div className="content">{v.isPartner ? <FoodPartner v={v} /> : <PatientCard v={v} />}<p className={v.saveProblem ? "save-note problem" : "save-note"} role="status">{v.saveText}</p></div></div>;
     return (
       <div className="shell">
         <Sidebar v={v} />
